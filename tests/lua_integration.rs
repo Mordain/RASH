@@ -870,6 +870,76 @@ fn terminal_size_is_unavailable_for_redirected_output() {
 }
 
 #[test]
+fn analog_clock_draws_local_time_and_handles_terminal_resize() {
+    let output = rash(&[
+        "-l",
+        r##"
+local frames, size_calls, time_calls = {}, 0, 0
+rash.terminal_size = function()
+    size_calls = size_calls + 1
+    if size_calls == 1 then return 41, 23 end
+    if size_calls == 2 then return 61, 31 end
+    if size_calls == 3 then return 8, 3 end
+end
+rash.enable_ansi = function() return true end
+rash.sleep = function(seconds) assert(seconds == 0.25) end
+os.time = function() time_calls = time_calls + 1; return time_calls end
+os.date = function(format, now)
+    assert(format == "*t")
+    return {hour = 3, min = 0, sec = 29 + now}
+end
+local write, flush = io.write, io.flush
+io.write = function(text) frames[#frames + 1] = text; return true end
+io.flush = function() return true end
+dofile("examples/analog_clock.lua")
+io.write, io.flush = write, flush
+assert(#frames == 3)
+local first, second, small = frames[1], frames[2], frames[3]
+local function row(frame, n)
+    return assert(frame:match("\27%[" .. n .. ";1H([^\27]*)"))
+end
+assert(#row(first, 1) == 41)
+assert(row(first, 7):sub(21, 21) == "+")
+assert(row(first, 11):sub(27, 27) == "#")
+assert(row(first, 17):sub(21, 21) == "*")
+assert(first:find("03:00:30", 1, true))
+assert(#row(second, 1) == 61)
+assert(second:find("\27[31;1H", 1, true))
+assert(second:find("03:00:31", 1, true))
+assert(#row(small, 1) == 8)
+assert(small:find("03:00:32", 1, true))
+"##,
+    ]);
+    success(&output);
+}
+
+#[test]
+fn analog_clock_prints_one_frame_with_current_local_time_when_redirected() {
+    let before = chrono::Local::now();
+    let output = success(&run_example("analog_clock.lua", &[]));
+    let after = chrono::Local::now();
+    assert!(!output.contains('\x1b'));
+    let lines: Vec<_> = output.lines().collect();
+    assert_eq!(lines.len(), 24);
+    assert!(lines[..23].iter().all(|line| line.len() == 80));
+    assert!(lines.iter().any(|line| line.contains('@')));
+    let actual = lines[23];
+    let start = before.timestamp();
+    let end = after.timestamp();
+    assert!(
+        (start..=end).any(|second| {
+            chrono::DateTime::from_timestamp(second, 0)
+                .unwrap()
+                .with_timezone(&chrono::Local)
+                .format("%H:%M:%S")
+                .to_string()
+                == actual
+        }),
+        "unexpected local time: {actual}"
+    );
+}
+
+#[test]
 fn game_of_life_bounds_frame_and_status_to_detected_screen() {
     let output = rash(&[
         "-l",

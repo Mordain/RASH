@@ -205,6 +205,12 @@ recent occurrence. History stores command text, timestamps, working directories,
 and statuses; do not enter secrets unless recording is disabled. The earlier
 `history.bin` file is left untouched and is not imported automatically.
 
+## Example: Analog clock
+
+Run `run examples/analog_clock.lua` in RASH for a live local-time clock. It
+adapts to terminal resizing; press Ctrl+C to stop. When output is redirected,
+it prints one clock frame at a default size.
+
 ## Example: Game of Life
 
 Run `rash examples/game_of_life.lua examples/life_files/20cQuadratic.rle` to

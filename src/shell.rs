@@ -3199,6 +3199,37 @@ mod tests {
         terminal.expect_success();
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn analog_clock_refreshes_and_stops_with_ctrl_c() {
+        let directory = TestDirectory::new();
+        let mut terminal = TestPty::with_size(
+            &directory,
+            portable_pty::PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        );
+        terminal.expect("RASH-PTY>");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("analog_clock.lua");
+        let script = shlex::try_quote(script.to_str().unwrap()).unwrap();
+        terminal.send(format!("run {script}\r").as_bytes());
+        terminal.expect("Ctrl+C to exit");
+        terminal.expect("Ctrl+C to exit");
+        terminal.send(b"\x03");
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"println clock-stopped\r");
+        terminal.expect("clock-stopped");
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"\x04");
+        terminal.expect("test result: ok.");
+        terminal.expect_success();
+    }
+
     #[test]
     fn history_records_displays_searches_and_replays() {
         let directory = TestDirectory::new();
