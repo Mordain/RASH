@@ -1,0 +1,59 @@
+# Lua scripting
+
+RASH embeds Lua 5.4. Run `rash script.lua [ARGS...]`, enter
+`run script.lua [ARGS...]` in the shell, or execute source with
+`rash -l 'print("hello")'`. `rash --check script.lua` checks syntax without
+executing the script. UTF-8 BOMs and first-line shebangs are accepted.
+
+Each invocation creates a fresh Lua state. `arg[0]` is the script path and
+`arg[1]`, `arg[2]`, and so on are its arguments. For `-l`, `arg[0]` is
+`<command>`. Lua uses 1-based array conventions and is case-sensitive.
+`os.exit(status)` exits the script without terminating an interactive shell.
+Lua runtime errors and syntax errors return a nonzero status.
+
+Lua scripts are not sandboxed: standard file and process APIs run with the
+current user's permissions. Native C module loading is disabled by the
+embedding library. `os.execute` and `io.popen` can invoke a system shell.
+Use `status` in the shell to display the embedded Lua language version and
+other process and scripting details.
+
+## RASH functions
+
+- `rash.run(command)`: run a RASH shell command in the current shell and return
+  its exit status. Shell built-ins, pipelines, and aliases are available; shell
+  state changes persist. The command uses RASH's normal string parsing.
+- `rash.exec(program, arguments)`: synchronously run an external program with
+  an array of string arguments, without a system shell. Standard input, output,
+  and error are inherited; output is not captured. Returns the process status
+  and raises an error if the process cannot be started.
+- `rash.match(pattern, text)`: search with a Rust regular expression. Recently
+  used patterns are cached for the Lua invocation.
+- `rash.list_files(directory, recursive)` and `rash.file_info(path)`: list
+  files and inspect file metadata. Metadata fields are `name`, `path`, `size`,
+  `modified`, and `attributes`.
+- `rash.which(command)`: find an executable on PATH or return `nil`.
+- `rash.spawn(command, ...)`: start a child with standard streams disconnected
+  and return its PID. `rash.terminate(pid)` stops and waits for a child started
+  by the same Lua invocation. These children are separate from shell jobs.
+- `rash.sleep(seconds)`, `rash.timer()`, `rash.random()`,
+  `rash.random(minimum, maximum)`, `rash.seed_random(seed)`, and
+  `rash.enable_ansi()` provide timing, random, and terminal helpers. Integer
+  random bounds are inclusive.
+- `rash.parse_options(arguments, specifications)` parses an argument array.
+  Each specification is `{name, short, long, kind, default}`; `kind` is `int`,
+  `str`, or `flag`. Use `false` as an absent default where needed; array tables
+  must not contain `nil` holes.
+- `rash.json_encode(value)` and `rash.json_decode(text)` convert JSON.
+  JSON null is represented by `rash.null`, not Lua `nil`; decoded empty arrays
+  retain their array identity. JSON integers outside Lua's integer range decode
+  as big integers, which cannot currently be passed back to `rash.json_encode`.
+- `rash.bigint(integer_or_string)` creates an arbitrary-precision integer.
+  It supports `+`, `-`, `*`, `//`, `%`, unary `-`, comparisons, and `tostring`.
+  Construct both operands as big integers for equality comparisons. Lua's
+  ordinary numbers do not automatically become arbitrary-precision integers.
+
+Explicit script paths are interpreted as Lua regardless of extension, except
+`.bas` files, which are rejected. Direct shell invocation recognizes `.lua`
+files; use `run` for an extensionless script. Interactive startup runs
+`startup.lua` from the configuration directory if it exists.
+Existing `startup.bas` files are not changed or run.

@@ -1,0 +1,16 @@
+# https://toml.io/
+
+[shell]
+prompt = "{esc}[1;32m{user}{esc}[0m@{esc}[1;31m{host}{esc}[0m:{esc}[1;35m{cwd}{esc}[0m [{status}]$ "
+#busybox = "busybox"
+
+[history]
+#enabled = false
+limit = 100000
+
+[aliases]
+ll = "ls -l"
+
+[environment]
+#MY_SETTING = "value"
+

@@ -1,0 +1,81 @@
+# Command reference
+
+Commands are split into tokens using `shlex`-compatible quoting. Direct commands
+check built-ins before expanding aliases; an expanded alias is then dispatched
+as an external command or BusyBox applet. Pipeline stages expand aliases before
+checking built-ins, unless the original non-internal command matches a BusyBox applet.
+External programs are searched for on `PATH`, run directly (never through an
+implicit system shell), and inherit the environment.
+
+When BusyBox is available, RASH prefers its installed applets for matching
+non-internal commands, including `PWD` and `ENV`. Internal commands such as
+`PRINT` and `CD` take precedence over applets.
+Applet availability is read from `busybox --list`; missing applets continue to
+use the normal RASH or external-command behavior. Set `[shell].busybox` in
+`config.toml` to a binary path to select a different executable, or `false` to
+disable BusyBox integration. The default is to search `PATH` for `busybox`.
+External commands run attached to the terminal when launched directly from an
+interactive terminal, allowing BusyBox `vi`, Rust-built programs, and other
+interactive programs to display and update output while they run.
+Command arguments support basic filename expansion: `*` matches zero or more
+characters, and `?` matches exactly one character. Matches are sorted; when a
+pattern matches nothing, it is passed through unchanged.
+
+| Command | Behaviour |
+| --- | --- |
+| `CD [PATH]` | Change directory; no path selects the home directory. |
+| `PWD` | Print current directory. |
+| `PRINT TEXT...` | Concatenate arguments without a separator or trailing newline; flush immediately. |
+| `PRINTLN TEXT...` | Concatenate arguments without a separator, followed by a newline; flush immediately. |
+| `SET [NAME=VALUE]` | Set a session environment variable, or list variables with no arguments. |
+| `UNSET NAME...` | Remove environment variables. |
+| `ENV` | List environment variables. |
+| `CONFIG [SETTING]` | Show config paths, authors, and active shell/runtime settings; optionally select one setting. |
+| `STATUS` | Show process and application details, Lua runtime information, and sampled resident code/data memory. |
+| `RUN FILE.lua [ARGS...]` | Execute a Lua script and pass optional arguments in `arg`. |
+| `HISTORY [search|prefix|fuzzy QUERY]` | Display/search stored commands with numeric event IDs. |
+| `HISTORY off/on/clear/import/export` | Control or transfer history. |
+| `!ID`, `!!`, `!PREFIX` | Replay a numbered entry, the latest entry, or the latest command starting with a prefix. |
+| `ALIAS [NAME=COMMAND]` | List current aliases in name order, or define a session alias; an empty command removes the alias. |
+| `HELP [COMMAND]` | Display built-in command help. |
+| `JOBS [-l]` | Print the number of tracked jobs, or their process IDs with `-l`. |
+| `WAIT [PID...]` | Wait for the specified tracked jobs, or all tracked jobs if no IDs are supplied. |
+| `KILL PID` | Forcibly terminate a tracked job. |
+| `EXIT [STATUS]` | Exit the interactive shell. |
+
+`CAT`, `CLEAR`, `COPY`, `DELETE`, `DIR`, `ECHO`, `LS`, `MKDIR`, `MOVE`, `RENAME`,
+`RMDIR`, `TYPE`, and `WHICH` are not RASH built-ins; they resolve to BusyBox applets
+or external executables when available.
+
+Use `SET NAME="value with spaces"` for values containing spaces. `SET NAME=`
+sets an empty value. Changes apply to the current RASH process and commands it
+launches; they do not change the parent process or persist across sessions.
+The `SET` listing can be piped or redirected.
+
+An empty or malformed alias loaded from configuration is reported as an error
+when invoked.
+
+`JOBS -l` prints one process ID per line, including jobs that have finished but
+have not yet been collected with `WAIT`. `WAIT` removes jobs it successfully
+waits for, reports failed child exits, and returns the first nonzero exit code
+in the order waited (or 1 if no exit code is available). Invalid or duplicate
+IDs are rejected, and an unknown ID or wait error is reported. A job that
+cannot be waited for remains tracked. Interrupting `WAIT` returns 130 and
+leaves the current and remaining jobs tracked. `KILL` accepts exactly one
+tracked process ID, reports termination errors and jobs that already exited,
+and leaves the job tracked so `WAIT` can collect it. Neither command targets
+processes outside the current shell's jobs.
+
+`STATUS` reports the RASH version, Lua language version from the embedded
+runtime, and scripting availability and trust boundaries. It measures resident
+memory for the whole process, including Lua, on Windows and Linux. Code is memory in
+executable pages, including shared libraries; data is all other resident pages,
+including heaps, stacks, and non-executable mappings. These are sampled page
+counts, not executable file size or total allocated virtual memory, and can
+change while being measured. Other platforms report that the measurement is
+unavailable.
+
+Text operators: `|`, `>`, and `>>`. Input and standard-error redirection are
+not yet supported. A single external command may be backgrounded with `&`;
+background jobs with output redirection are not supported.
+

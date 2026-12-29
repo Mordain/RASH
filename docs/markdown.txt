@@ -1,0 +1,13 @@
+
+Microsoft MarkItDown
+
+GitHub: https://github.com/microsoft/markitdown
+
+Install:
+
+pip install markitdown
+
+Convert:
+
+markitdown input.html -o output.md
+

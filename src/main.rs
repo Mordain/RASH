@@ -1,0 +1,125 @@
+mod completion;
+mod formatting;
+mod history;
+mod lua;
+mod process_status;
+mod services;
+mod shell;
+
+use clap::Parser;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(name = "rash", version, about = "RASH command shell")]
+struct Cli {
+    /// Execute a shell command
+    #[arg(short = 'c')]
+    command: Option<String>,
+    /// Execute a Lua command
+    #[arg(short = 'l', allow_hyphen_values = true, conflicts_with_all = ["command", "check", "script_and_args"])]
+    lua_command: Option<String>,
+    /// Check Lua syntax without running
+    #[arg(long)]
+    check: Option<PathBuf>,
+    /// Lua script followed by its arguments
+    #[arg(
+        value_name = "SCRIPT",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    script_and_args: Vec<OsString>,
+}
+
+fn main() {
+    let cli = Cli::parse();
+    if cli.command.is_none() {
+        if let Some(path) = &cli.check {
+            let result = lua::read_script(path).and_then(|source| {
+                lua::check(&source, &path.display().to_string()).map_err(|error| error.to_string())
+            });
+            let status = match result {
+                Ok(()) => {
+                    println!("{}: syntax OK", path.display());
+                    0
+                }
+                Err(error) => {
+                    eprintln!("{}", error);
+                    1
+                }
+            };
+            std::process::exit(status);
+        }
+    }
+    let mut shell = match shell::Shell::new() {
+        Ok(shell) => shell,
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    };
+
+    let status = if let Some(command) = cli.command {
+        shell.execute_line(&command)
+    } else if let Some(command) = cli.lua_command {
+        shell.execute_lua(&command)
+    } else if !cli.script_and_args.is_empty() {
+        let mut arguments = cli.script_and_args.into_iter();
+        let script = PathBuf::from(arguments.next().expect("script is present"));
+        let args = arguments
+            .map(|argument| {
+                argument
+                    .into_string()
+                    .map_err(|_| "rash: script arguments must be valid UTF-8")
+            })
+            .collect::<Result<Vec<_>, _>>();
+        match args {
+            Ok(args) => shell.execute_script(&script, &args),
+            Err(error) => {
+                eprintln!("{error}");
+                2
+            }
+        }
+    } else {
+        shell.repl()
+    };
+
+    std::process::exit(status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_help_and_options_are_passed_to_the_script() {
+        let cli = Cli::try_parse_from(["rash", "example.lua", "--help", "-H", "5"]).unwrap();
+        assert_eq!(
+            cli.script_and_args,
+            ["example.lua", "--help", "-H", "5"]
+                .into_iter()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["rash", "--help"]),
+            Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp
+        ));
+    }
+
+    #[test]
+    fn lua_command_conflicts_with_other_execution_modes() {
+        for args in [
+            vec!["rash", "-l", "print(1)", "-c", "echo hi"],
+            vec!["rash", "-l", "print(1)", "--check", "example.lua"],
+            vec!["rash", "-l", "print(1)", "example.lua"],
+        ] {
+            assert!(matches!(
+                Cli::try_parse_from(args),
+                Err(error) if error.kind() == clap::error::ErrorKind::ArgumentConflict
+            ));
+        }
+        let cli = Cli::try_parse_from(["rash", "-l", "-- Lua comment"]).unwrap();
+        assert_eq!(cli.lua_command.as_deref(), Some("-- Lua comment"));
+    }
+}

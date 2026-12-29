@@ -1,0 +1,33 @@
+[package]
+name = "rash"
+version = "0.1.0"
+edition = "2021"
+description = "A cross-platform command shell with Lua scripting"
+license = "MIT"
+
+[[bin]]
+name = "rash"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+dirs = "6"
+regex = "1"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+chrono = "0.4"
+toml = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
+rand = "0.8"
+rustyline = "14"
+ctrlc = "3"
+shlex = "1"
+mlua = { version = "0.11", features = ["lua54", "vendored", "serialize"] }
+num-bigint = "0.4"
+num-integer = "0.1"
+num-traits = "0.2"
+
+[dev-dependencies]
+portable-pty = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Memory", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
