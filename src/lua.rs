@@ -614,12 +614,12 @@ assert(not pcall(rash.terminate, 0))
         assert_eq!(
             commands,
             [
-                "run examples/quicksort.lua 50",
-                "run examples/pi_digits.lua 75",
-                "run examples/bsp_dungeon.lua -W 78 -H 30",
-                "run examples/sieve.lua 100",
-                "status",
-                "config",
+                "@run examples/quicksort.lua 50",
+                "@run examples/pi_digits.lua 75",
+                "@run examples/bsp_dungeon.lua -W 78 -H 30",
+                "@run examples/sieve.lua 100",
+                "@status",
+                "@config",
             ]
         );
     }

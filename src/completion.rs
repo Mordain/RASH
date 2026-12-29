@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 const BUILTINS: &[&str] = &[
     "alias", "cd", "config", "env", "exit", "help", "history", "jobs", "kill", "print", "println",
-    "pwd", "run", "set", "status", "unset", "wait",
+    "pwd", "run", "set", "status", "unset", "wait", "watch",
 ];
 
 #[derive(Default)]
@@ -63,10 +63,16 @@ impl CompletionState {
             || previous.ends_with(';');
 
         if command_position && !word.contains('/') && !word.contains('\\') {
-            for name in BUILTINS
+            for name in BUILTINS {
+                let name = format!("@{name}");
+                if starts_with(&name, &word, true) {
+                    candidates.insert(name);
+                }
+            }
+            for name in self
+                .aliases
                 .iter()
-                .copied()
-                .chain(self.aliases.iter().map(String::as_str))
+                .map(String::as_str)
                 .chain(self.applets.iter().map(String::as_str))
             {
                 if starts_with(name, &word, true) {
@@ -447,14 +453,16 @@ mod tests {
     fn completes_commands_aliases_and_applets() {
         let fixture = Fixture::new();
         let state = fixture.state();
-        assert!(replacements(&state, "his").1.contains(&"history".into()));
-        assert!(replacements(&state, "stat").1.contains(&"status".into()));
+        assert!(replacements(&state, "@his").1.contains(&"@history".into()));
+        assert!(replacements(&state, "@stat").1.contains(&"@status".into()));
+        assert!(replacements(&state, "@wat").1.contains(&"@watch".into()));
         assert!(replacements(&state, "shor").1.contains(&"shortcut".into()));
         assert!(replacements(&state, "l").1.contains(&"ls".into()));
-        let line = "echo x | his";
+        let line = "echo x | @his";
         let (start, candidates) = replacements(&state, line);
-        assert_eq!(&line[start..], "his");
-        assert!(candidates.contains(&"history".into()));
+        assert_eq!(&line[start..], "@his");
+        assert!(candidates.contains(&"@history".into()));
+        assert!(!replacements(&state, "his").1.contains(&"@history".into()));
     }
 
     #[test]

@@ -21,7 +21,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct PromptHighlighter {
     colored_prompt: String,
@@ -188,6 +188,7 @@ pub struct Shell {
     busybox_applets: HashSet<String>,
     script_depth: usize,
     interrupt: Option<Arc<AtomicBool>>,
+    watch_active: bool,
 }
 
 impl Shell {
@@ -213,6 +214,7 @@ impl Shell {
             busybox_applets: HashSet::new(),
             script_depth: 0,
             interrupt: None,
+            watch_active: false,
         }
     }
 
@@ -329,7 +331,7 @@ impl Shell {
         };
         let words: Vec<_> = recording_command.split_whitespace().collect();
         let skip_recording = words.len() == 2
-            && words[0].eq_ignore_ascii_case("history")
+            && words[0].eq_ignore_ascii_case("@history")
             && ["clear", "off", "disable"]
                 .iter()
                 .any(|value| words[1].eq_ignore_ascii_case(value));
@@ -454,7 +456,7 @@ impl Shell {
             status = self.execute_line(line);
             let words: Vec<_> = line.split_whitespace().collect();
             if words.len() == 2
-                && words[0].eq_ignore_ascii_case("history")
+                && words[0].eq_ignore_ascii_case("@history")
                 && words[1].eq_ignore_ascii_case("clear")
                 && status == 0
             {
@@ -462,7 +464,7 @@ impl Shell {
                     eprintln!("rash: cannot clear line editor history: {error}");
                 }
             } else if words.len() >= 3
-                && words[0].eq_ignore_ascii_case("history")
+                && words[0].eq_ignore_ascii_case("@history")
                 && words[1].eq_ignore_ascii_case("import")
                 && status == 0
             {
@@ -629,13 +631,14 @@ impl Shell {
         } else {
             self.cwd.join(script)
         };
-        if script
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("bas"))
-            || (script
+        if !tokens[0].starts_with('@')
+            && (script
                 .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
-                && script.is_file())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("bas"))
+                || (script
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
+                    && script.is_file()))
         {
             return self.execute_script(&script, &tokens[1..]);
         }
@@ -717,12 +720,13 @@ impl Shell {
                         };
                         self.execute_script(&path, &tokens[2..])
                     } else {
-                        eprintln!("rash: run: expected a Lua script path");
+                        eprintln!("rash: @run: expected a Lua script path");
                         1
                     }
                 }
                 "wait" => self.wait_jobs(&tokens[1..]),
                 "kill" => self.kill_job(&tokens[1..]),
+                "watch" => self.watch(&tokens[1..]),
                 _ => {
                     eprintln!("rash: {name}: unsupported built-in");
                     1
@@ -742,11 +746,8 @@ impl Shell {
         if context == CommandContext::Pipeline {
             self.discover_busybox();
         }
-        // Direct aliases remain external commands; pipeline aliases can resolve to built-ins.
-        let direct_builtin = context == CommandContext::Direct
-            && (is_shell_internal(&name) || is_output_builtin(&name));
-        let mut applet = self.is_busybox_applet(&name);
-        if !applet && !direct_builtin {
+        let mut applet = !name.starts_with('@') && self.is_busybox_applet(&name);
+        if !applet && !name.starts_with('@') {
             let alias_name = if context == CommandContext::Direct {
                 tokens[0].to_lowercase()
             } else {
@@ -755,9 +756,19 @@ impl Shell {
             if let Some(expanded) = self.expand_alias(&tokens, &alias_name)? {
                 tokens = expanded;
                 name = tokens[0].to_ascii_lowercase();
-                applet = self.is_busybox_applet(&name);
+                applet = !name.starts_with('@') && self.is_busybox_applet(&name);
             }
         }
+        let direct_builtin = if let Some(builtin) = name.strip_prefix('@') {
+            if !is_shell_internal(builtin) && !is_output_builtin(builtin) {
+                return Err(format!("unknown built-in: {}", tokens[0]));
+            }
+            name = builtin.to_string();
+            tokens[0] = name.clone();
+            true
+        } else {
+            false
+        };
         Ok(ResolvedCommand {
             tokens,
             name,
@@ -767,9 +778,6 @@ impl Shell {
     }
 
     fn is_busybox_applet(&mut self, name: &str) -> bool {
-        if is_shell_internal(name) {
-            return false;
-        }
         self.discover_busybox();
         self.busybox.is_some() && self.busybox_applets.contains(name)
     }
@@ -799,7 +807,7 @@ impl Shell {
                 tokens,
                 name,
                 applet,
-                ..
+                direct_builtin,
             } = match self.resolve_command(tokens, CommandContext::Pipeline) {
                 Ok(resolved) => resolved,
                 Err(error) => {
@@ -808,14 +816,14 @@ impl Shell {
                 }
             };
             if is_pipeline
-                && (name == "run"
+                && ((direct_builtin && name == "run")
                     || Path::new(&tokens[0])
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("lua")))
             {
-                let (script, args) = if name == "run" {
+                let (script, args) = if direct_builtin && name == "run" {
                     let Some(script) = tokens.get(1) else {
-                        eprintln!("rash: run: expected a Lua script path");
+                        eprintln!("rash: @run: expected a Lua script path");
                         return 1;
                     };
                     (script.as_str(), &tokens[2..])
@@ -833,7 +841,7 @@ impl Shell {
                 }
                 continue;
             }
-            if is_output_builtin(&name) && !applet {
+            if direct_builtin && is_output_builtin(&name) && !applet {
                 if (matches!(name.as_str(), "alias" | "set") && tokens.len() != 1)
                     || (name == "history"
                         && tokens.get(1).is_some_and(|arg| {
@@ -849,7 +857,7 @@ impl Shell {
                 commands.push((Stage::Builtin(tokens), redirects));
                 continue;
             }
-            if is_shell_internal(&name)
+            if (direct_builtin && is_shell_internal(&name))
                 || Path::new(&tokens[0]).extension().is_some_and(|ext| {
                     ext.eq_ignore_ascii_case("bas") || ext.eq_ignore_ascii_case("lua")
                 })
@@ -1075,7 +1083,7 @@ impl Shell {
                 .map_err(|e| e.to_string()),
             "help" => write!(
                 output,
-                "Built-ins: cd pwd print println set unset env config status history alias jobs wait kill run exit\nFor Lua scripting, see docs/lua.md\n"
+                "Built-ins: @cd @pwd @print @println @set @unset @env @config @status @history @alias @help @jobs @wait @kill @watch @run @exit\nFor Lua scripting, see docs/lua.md\n"
             )
             .map_err(|e| e.to_string()),
             "jobs" => match &tokens[1..] {
@@ -1085,11 +1093,56 @@ impl Shell {
                     .iter()
                     .try_for_each(|child| writeln!(output, "{}", child.id()))
                     .map_err(|e| e.to_string()),
-                _ => Err("usage: jobs [-l]".into()),
+                _ => Err("usage: @jobs [-l]".into()),
             },
             _ => return None,
         };
         Some(result)
+    }
+
+    fn watch(&mut self, args: &[String]) -> i32 {
+        let (interval, command) = match parse_watch(args) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("rash: @watch: {error}");
+                return 2;
+            }
+        };
+        if self.watch_active {
+            eprintln!("rash: @watch: nested watches are not supported");
+            return 1;
+        }
+        let owned_interrupt = self.interrupt.is_none();
+        if owned_interrupt {
+            let interrupt = match interactive_interrupt() {
+                Ok(interrupt) => interrupt,
+                Err(error) => {
+                    eprintln!("rash: @watch: {error}");
+                    return 1;
+                }
+            };
+            interrupt.store(false, Ordering::SeqCst);
+            self.interrupt = Some(interrupt);
+        }
+        self.watch_active = true;
+        while !self.interrupted() {
+            self.execute_shell_inner(&command);
+            let start = Instant::now();
+            while !self.interrupted() && start.elapsed() < interval {
+                thread::sleep(
+                    interval
+                        .saturating_sub(start.elapsed())
+                        .min(Duration::from_millis(25)),
+                );
+            }
+        }
+        if owned_interrupt {
+            if let Some(interrupt) = self.interrupt.take() {
+                interrupt.store(false, Ordering::SeqCst);
+            }
+        }
+        self.watch_active = false;
+        130
     }
 
     fn execute_set(args: &[String], output: &mut dyn Write) -> Result<(), String> {
@@ -1098,14 +1151,14 @@ impl Shell {
             [assignment] => {
                 let (name, value) = assignment
                     .split_once('=')
-                    .ok_or("usage: set [NAME=VALUE]")?;
+                    .ok_or("usage: @set [NAME=VALUE]")?;
                 if name.is_empty() || name.contains('\0') || value.contains('\0') {
                     return Err("invalid environment variable name or value".into());
                 }
                 env::set_var(name, value);
                 Ok(())
             }
-            _ => Err("usage: set [NAME=VALUE]".into()),
+            _ => Err("usage: @set [NAME=VALUE]".into()),
         }
     }
 
@@ -1143,7 +1196,7 @@ impl Shell {
                     return 1;
                 };
                 if matches.next().is_some() {
-                    eprintln!("rash: wait: ambiguous process ID {pid}; use wait without IDs");
+                    eprintln!("rash: wait: ambiguous process ID {pid}; use @wait without IDs");
                     return 1;
                 }
                 selected.push(index);
@@ -1189,7 +1242,7 @@ impl Shell {
 
     fn kill_job(&mut self, args: &[String]) -> i32 {
         let [arg] = args else {
-            eprintln!("rash: kill: usage: kill PID");
+            eprintln!("rash: kill: usage: @kill PID");
             return 2;
         };
         let Some(pid) = job_id(arg) else {
@@ -1237,7 +1290,7 @@ impl Shell {
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "usage: config [shell|configuration|history|busybox]",
+                    "usage: @config [shell|configuration|history|busybox]",
                 ));
             }
         };
@@ -1360,7 +1413,7 @@ impl Shell {
             }
             _ => {
                 return Err(
-                    "usage: history [search|prefix|fuzzy QUERY | on | off | clear | import|export FILE]"
+                    "usage: @history [search|prefix|fuzzy QUERY | on | off | clear | import|export FILE]"
                         .into(),
                 )
             }
@@ -1908,7 +1961,52 @@ fn is_shell_internal(name: &str) -> bool {
             | "status"
             | "unset"
             | "wait"
+            | "watch"
     )
+}
+
+fn parse_watch(args: &[String]) -> Result<(Duration, String), String> {
+    let (interval, args) = if args.first().is_some_and(|arg| arg == "-n") {
+        let seconds = args
+            .get(1)
+            .ok_or("usage: @watch [-n SEC] COMMAND [ARGS...]")?
+            .parse::<f64>()
+            .map_err(|_| "interval must be a positive number of seconds")?;
+        let duration = Duration::try_from_secs_f64(seconds)
+            .map_err(|_| "interval must be a positive number of seconds")?;
+        if duration.is_zero() {
+            return Err("interval must be a positive number of seconds".into());
+        }
+        (duration, &args[2..])
+    } else {
+        (Duration::from_secs(2), args)
+    };
+    let args = if args.first().is_some_and(|arg| arg == "--") {
+        &args[1..]
+    } else if args.first().is_some_and(|arg| arg.starts_with('-')) {
+        return Err(format!("unknown option: {}", args[0]));
+    } else {
+        args
+    };
+    if args.is_empty() {
+        return Err("usage: @watch [-n SEC] COMMAND [ARGS...]".into());
+    }
+    let command = if args.len() == 1 {
+        args[0].clone()
+    } else {
+        args.iter()
+            .map(|arg| {
+                shlex::try_quote(arg)
+                    .map(|quoted| quoted.into_owned())
+                    .map_err(|error| format!("cannot quote command argument: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .join(" ")
+    };
+    if command.trim().is_empty() {
+        return Err("command must not be empty".into());
+    }
+    Ok((interval, command))
 }
 
 fn is_output_builtin(name: &str) -> bool {
@@ -2010,8 +2108,8 @@ fn expand_history(
 mod tests {
     use super::{
         expand_history, is_shell_internal, parse_output_redirections, parse_pipeline_command,
-        split_pipeline, stop_child, wait_foreground, ConfigStatus, History, PromptHighlighter,
-        SearchMode, Shell,
+        parse_watch, split_pipeline, stop_child, wait_foreground, ConfigStatus, History,
+        PromptHighlighter, SearchMode, Shell,
     };
     use crate::formatting::strip_ansi_sequences;
     use rustyline::highlight::Highlighter;
@@ -2060,6 +2158,7 @@ mod tests {
             busybox_applets: HashSet::new(),
             script_depth: 0,
             interrupt: None,
+            watch_active: false,
         }
     }
 
@@ -2078,6 +2177,91 @@ mod tests {
     }
 
     #[test]
+    fn watch_validates_interval_and_preserves_command_arguments() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+        };
+        let (interval, command) = parse_watch(&args(&["@println", "hello world"])).unwrap();
+        assert_eq!(interval, std::time::Duration::from_secs(2));
+        assert_eq!(shlex::split(&command).unwrap(), ["@println", "hello world"]);
+        let (interval, command) =
+            parse_watch(&args(&["-n", "0.125", "@println hi | cat"])).unwrap();
+        assert_eq!(interval, std::time::Duration::from_millis(125));
+        assert_eq!(command, "@println hi | cat");
+        for values in [
+            vec![],
+            vec!["-n"],
+            vec!["-n", "1"],
+            vec!["-n", "0", "@pwd"],
+            vec!["-n", "-1", "@pwd"],
+            vec!["-n", "NaN", "@pwd"],
+            vec!["-n", "inf", "@pwd"],
+            vec!["-n", "1e-100", "@pwd"],
+            vec!["-x", "@pwd"],
+            vec![" "],
+        ] {
+            assert!(parse_watch(&args(&values)).is_err(), "{values:?}");
+        }
+    }
+
+    #[test]
+    fn watch_repeats_and_interrupts_without_recording_each_iteration() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let directory = TestDirectory::new();
+        let script = directory.0.join("watch script.lua");
+        std::fs::write(
+            &script,
+            "local file = assert(io.open(arg[1], 'ab')); assert(file:write('x')); assert(file:close()); os.exit(7)",
+        )
+        .unwrap();
+        let mut shell = test_shell(&directory);
+        shell.watch_active = true;
+        assert_eq!(shell.watch(&["@pwd".into()]), 1);
+        shell.watch_active = false;
+        for (index, (option, minimum)) in [
+            ("-n 0.1 ", Duration::from_millis(100)),
+            ("", Duration::from_secs(2)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let output = directory.0.join(format!("watch output {index}.txt"));
+            let interrupt = Arc::new(AtomicBool::new(false));
+            shell.interrupt = Some(Arc::clone(&interrupt));
+            let output_for_thread = output.clone();
+            let worker = std::thread::spawn(move || {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(6) {
+                    if std::fs::read(&output_for_thread).is_ok_and(|contents| contents.len() >= 2) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                interrupt.store(true, Ordering::SeqCst);
+            });
+            let command = format!(
+                "@watch {option}@run {} {}",
+                shlex::try_quote(script.to_str().unwrap()).unwrap(),
+                shlex::try_quote(output.to_str().unwrap()).unwrap()
+            );
+            let start = Instant::now();
+            assert_eq!(shell.execute_line(&command), 130);
+            worker.join().unwrap();
+            assert!(start.elapsed() >= minimum);
+            assert!(std::fs::read(&output).unwrap().len() >= 2);
+            let entries = shell.history.search("", SearchMode::Substring, 10).unwrap();
+            assert_eq!(entries.len(), index + 1);
+            assert_eq!(entries[0].1, command);
+        }
+    }
+
+    #[test]
     fn busybox_applet_lookup_preserves_shell_internal_commands() {
         assert!(is_shell_internal("exit"));
         assert!(is_shell_internal("cd"));
@@ -2093,7 +2277,7 @@ mod tests {
         let mut shell = test_shell(&directory);
         let output = directory.0.join("status.txt");
         let quoted = shlex::try_quote(output.to_str().unwrap()).unwrap();
-        assert_eq!(shell.execute_line(&format!("status > {quoted}")), 0);
+        assert_eq!(shell.execute_line(&format!("@status > {quoted}")), 0);
         let text = std::fs::read_to_string(&output).unwrap();
         assert!(text.contains(&format!("ID: {}", std::process::id())));
         assert!(text.contains(&format!("RASH version: {}", env!("CARGO_PKG_VERSION"))));
@@ -2104,13 +2288,13 @@ mod tests {
 
         let filter = if cfg!(windows) { "findstr" } else { "grep" };
         assert_eq!(
-            shell.execute_line(&format!("status | {filter} Code > {quoted}")),
+            shell.execute_line(&format!("@status | {filter} Code > {quoted}")),
             0
         );
         assert!(std::fs::read_to_string(&output)
             .unwrap()
             .contains("Code (executable pages):"));
-        assert_eq!(shell.execute_line("status extra"), 1);
+        assert_eq!(shell.execute_line("@status extra"), 1);
     }
 
     #[test]
@@ -2137,7 +2321,7 @@ mod tests {
             name: name.clone(),
         };
         assert_eq!(
-            shell.execute_line(&format!("set {name}='hello world=ok'")),
+            shell.execute_line(&format!("@set {name}='hello world=ok'")),
             0
         );
         assert_eq!(std::env::var(&name).unwrap(), "hello world=ok");
@@ -2154,7 +2338,7 @@ mod tests {
         let output = directory.0.join("set-output.txt");
         let quoted = shlex::try_quote(output.to_str().unwrap()).unwrap();
         assert_eq!(
-            shell.execute_line(&format!("set | {filter} {name} > {quoted}")),
+            shell.execute_line(&format!("@set | {filter} {name} > {quoted}")),
             0
         );
         assert_eq!(
@@ -2180,11 +2364,11 @@ mod tests {
             "hello world=ok"
         );
 
-        assert_eq!(shell.execute_line(&format!("set {name}=")), 0);
+        assert_eq!(shell.execute_line(&format!("@set {name}=")), 0);
         assert_eq!(std::env::var(&name).unwrap(), "");
-        assert_eq!(shell.execute_line("set =value"), 1);
-        assert_eq!(shell.execute_line("set missing-equals"), 1);
-        assert_eq!(shell.execute_line(&format!("set {name}=one extra")), 1);
+        assert_eq!(shell.execute_line("@set =value"), 1);
+        assert_eq!(shell.execute_line("@set missing-equals"), 1);
+        assert_eq!(shell.execute_line(&format!("@set {name}=one extra")), 1);
         assert_eq!(std::env::var(&name).unwrap(), "");
     }
 
@@ -2200,11 +2384,11 @@ mod tests {
         assert!(split_pipeline("cat | ").is_err());
         assert!(split_pipeline("cat | 'unterminated").is_err());
         assert!(split_pipeline("echo test # | comment").unwrap().is_none());
-        assert!(parse_pipeline_command("PRINTLN 1 < 2 | cat").is_err());
-        let stages = parse_pipeline_command("PRINTLN '1 < 2' > output | cat")
+        assert!(parse_pipeline_command("@PRINTLN 1 < 2 | cat").is_err());
+        let stages = parse_pipeline_command("@PRINTLN '1 < 2' > output | cat")
             .unwrap()
             .unwrap();
-        assert_eq!(stages[0].source.trim(), "PRINTLN '1 < 2'");
+        assert_eq!(stages[0].source.trim(), "@PRINTLN '1 < 2'");
         assert_eq!(stages[0].redirects[0].path, "output");
     }
 
@@ -2216,7 +2400,7 @@ mod tests {
             true,
         )));
         assert_eq!(
-            shell.execute_shell_inner("alias first=pwd; alias second=pwd"),
+            shell.execute_shell_inner("@alias first=pwd; @alias second=pwd"),
             130
         );
         assert_eq!(shell.aliases.get("first").map(String::as_str), Some("pwd"));
@@ -2237,21 +2421,24 @@ mod tests {
     }
 
     #[test]
-    fn direct_and_pipeline_alias_precedence_is_preserved() {
+    fn prefixed_builtins_and_aliases_dispatch_consistently() {
         let directory = TestDirectory::new();
         let mut shell = test_shell(&directory);
         shell.aliases.insert("print".into(), "'".into());
-        assert_eq!(shell.execute_line("print direct"), 0);
-        assert_eq!(shell.execute_line("print direct > output.txt"), 1);
-        assert!(!directory.0.join("output.txt").exists());
+        assert_eq!(shell.execute_line("@print direct"), 0);
+        assert_eq!(shell.execute_line("@print direct > output.txt"), 0);
+        assert_eq!(
+            std::fs::read(directory.0.join("output.txt")).unwrap(),
+            b"direct"
+        );
 
-        shell.aliases.insert("say".into(), "println".into());
+        shell.aliases.insert("say".into(), "@println".into());
         assert_eq!(shell.execute_line("say 'two words' > output.txt"), 0);
         assert_eq!(
             std::fs::read(directory.0.join("output.txt")).unwrap(),
             b"two words\n"
         );
-        assert_eq!(shell.execute_line("say hello | cd ."), 1);
+        assert_eq!(shell.execute_line("say hello | @cd ."), 1);
     }
 
     #[test]
@@ -2296,7 +2483,7 @@ mod tests {
             data
         );
 
-        let command = format!(r#"PRINTLN "hello | world" | {filter} hello"#);
+        let command = format!(r#"@PRINTLN "hello | world" | {filter} hello"#);
         let stages = parse_pipeline_command(&command).unwrap().unwrap();
         assert_eq!(
             shell.execute_pipeline(stages, Some(std::fs::File::create(&output).unwrap())),
@@ -2312,7 +2499,7 @@ mod tests {
         shell
             .aliases
             .insert("testalias".into(), "echo value".into());
-        let command = format!("alias | {filter} testalias");
+        let command = format!("@alias | {filter} testalias");
         let stages = parse_pipeline_command(&command).unwrap().unwrap();
         assert_eq!(
             shell.execute_pipeline(stages, Some(std::fs::File::create(&output).unwrap())),
@@ -2343,7 +2530,7 @@ mod tests {
             1
         );
         assert_eq!(shell.execute_line("cat |"), 1);
-        assert_eq!(shell.execute_line("cd . | cat"), 1);
+        assert_eq!(shell.execute_line("@cd . | cat"), 1);
         assert_eq!(
             shell.execute_line("rash-command-that-does-not-exist | cat"),
             127
@@ -2402,8 +2589,8 @@ mod tests {
         shell.aliases.insert("pwd".into(), "'".into());
         assert_eq!(shell.execute_line("pwd"), 9);
         assert_eq!(shell.execute_line("pwd > pwd.txt"), 9);
-        assert_eq!(shell.execute_line("print internal"), 0);
-        assert_eq!(shell.execute_line("print internal > print.txt"), 0);
+        assert_eq!(shell.execute_line("@print internal"), 0);
+        assert_eq!(shell.execute_line("@print internal > print.txt"), 0);
         assert_eq!(
             std::fs::read(directory.0.join("print.txt")).unwrap(),
             b"internal"
@@ -2479,7 +2666,7 @@ mod tests {
         let command = format!("cat {file} > untouched.txt >");
         assert_eq!(shell.execute_line(&command), 1);
         assert!(!directory.0.join("untouched.txt").exists());
-        assert_eq!(shell.execute_line("config > config.txt"), 0);
+        assert_eq!(shell.execute_line("@config > config.txt"), 0);
         assert!(std::fs::read_to_string(directory.0.join("config.txt"))
             .unwrap()
             .contains("Shell:"));
@@ -2495,16 +2682,16 @@ mod tests {
 
         let config: toml::Value = toml::from_str("[aliases]\nll = 'ls -l'\n").unwrap();
         shell.apply_config(&config);
-        assert_eq!(shell.execute_line("alias zebra='echo hello world'"), 0);
-        assert_eq!(shell.execute_line("alias aardvark=pwd"), 0);
-        assert_eq!(shell.execute_line("alias"), 0);
+        assert_eq!(shell.execute_line("@alias zebra='echo hello world'"), 0);
+        assert_eq!(shell.execute_line("@alias aardvark=pwd"), 0);
+        assert_eq!(shell.execute_line("@alias"), 0);
         shell.list_aliases(&mut output).unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
             "aardvark=pwd\nll=ls -l\nzebra=echo hello world\n"
         );
 
-        assert_eq!(shell.execute_line("alias zebra="), 0);
+        assert_eq!(shell.execute_line("@alias zebra="), 0);
         let mut output = Vec::new();
         shell.list_aliases(&mut output).unwrap();
         assert_eq!(
@@ -2520,7 +2707,7 @@ mod tests {
         shell.prompt = "{user}> ".into();
         shell.history.enabled = false;
         shell.history.limit = 42;
-        std::fs::write(&shell.startup_path, "PRINT 1").unwrap();
+        std::fs::write(&shell.startup_path, "@PRINT 1").unwrap();
 
         let output = config_output(&mut shell, &[]);
         assert!(output.contains(&format!("Version: {}", env!("CARGO_PKG_VERSION"))));
@@ -2541,9 +2728,9 @@ mod tests {
         let output = config_output(&mut shell, &["HISTORY"]);
         assert!(output.contains("Recording: on (no entries stored with a zero limit)"));
         assert!(!output.contains("BusyBox:"));
-        assert_eq!(shell.execute_line("config history"), 0);
-        assert_eq!(shell.execute_line("config invalid"), 1);
-        assert_eq!(shell.execute_line("config history extra"), 1);
+        assert_eq!(shell.execute_line("@config history"), 0);
+        assert_eq!(shell.execute_line("@config invalid"), 1);
+        assert_eq!(shell.execute_line("@config history extra"), 1);
     }
 
     #[test]
@@ -2553,11 +2740,11 @@ mod tests {
         shell.history.enabled = false;
         let lua = shell.startup_path.clone();
         let basic = lua.with_extension("bas");
-        std::fs::write(&basic, "rash.run('alias startup_choice=basic')\n").unwrap();
+        std::fs::write(&basic, "rash.run('@alias startup_choice=basic')\n").unwrap();
         shell.run_startup();
         assert!(!shell.aliases.contains_key("startup_choice"));
         assert!(basic.is_file());
-        std::fs::write(&lua, "rash.run('alias startup_choice=lua')\n").unwrap();
+        std::fs::write(&lua, "rash.run('@alias startup_choice=lua')\n").unwrap();
         shell.run_startup();
         assert_eq!(
             shell.aliases.get("startup_choice").map(String::as_str),
@@ -2574,12 +2761,12 @@ mod tests {
         let script = directory.0.join("example script.LUA");
         std::fs::write(
             &script,
-            "assert(arg[1] == 'two words'); rash.run('alias lua_dispatch=works'); os.exit(7)",
+            "assert(arg[1] == 'two words'); rash.run('@alias lua_dispatch=works'); os.exit(7)",
         )
         .unwrap();
         assert_eq!(shell.execute_line("'example script.LUA' 'two words'"), 7);
         assert_eq!(
-            shell.execute_line("run 'example script.LUA' 'two words'"),
+            shell.execute_line("@run 'example script.LUA' 'two words'"),
             7
         );
         assert_eq!(
@@ -2649,14 +2836,14 @@ mod tests {
         );
         assert_eq!(status, 0);
         assert_eq!(output, b"hello world\n");
-        assert_eq!(shell.execute_line("print 'hello ' world > output.txt"), 0);
-        assert_eq!(shell.execute_line("println '!' >> output.txt"), 0);
+        assert_eq!(shell.execute_line("@print 'hello ' world > output.txt"), 0);
+        assert_eq!(shell.execute_line("@println '!' >> output.txt"), 0);
         assert_eq!(
             std::fs::read(directory.0.join("output.txt")).unwrap(),
             b"hello world!\n"
         );
         assert_eq!(
-            shell.execute_line("println source | println result > pipeline.txt"),
+            shell.execute_line("@println source | @println result > pipeline.txt"),
             0
         );
         assert_eq!(
@@ -2730,7 +2917,7 @@ mod tests {
         let executable = std::env::current_exe().unwrap();
         let executable = shlex::try_quote(executable.to_str().unwrap()).unwrap();
         let command =
-            format!("history | {executable} --exact shell::tests::pipeline_slow_consumer_helper");
+            format!("@history | {executable} --exact shell::tests::pipeline_slow_consumer_helper");
         let start = std::time::Instant::now();
         assert_eq!(shell.execute_shell_inner(&command), 130);
         signal.join().unwrap();
@@ -2791,15 +2978,15 @@ mod tests {
         let pid = add_test_job(shell, "sleep");
         let unknown = if pid == u32::MAX { pid - 1 } else { u32::MAX };
 
-        assert_eq!(shell.execute_shell_inner("kill"), 2);
-        assert_eq!(shell.execute_shell_inner("kill not-a-pid"), 2);
-        assert_eq!(shell.execute_shell_inner("kill 0"), 2);
-        assert_eq!(shell.execute_shell_inner(&format!("kill {pid} extra")), 2);
-        assert_eq!(shell.execute_shell_inner(&format!("kill {unknown}")), 1);
-        assert_eq!(shell.execute_shell_inner("wait -1"), 2);
-        assert_eq!(shell.execute_shell_inner(&format!("wait {pid} {pid}")), 2);
+        assert_eq!(shell.execute_shell_inner("@kill"), 2);
+        assert_eq!(shell.execute_shell_inner("@kill not-a-pid"), 2);
+        assert_eq!(shell.execute_shell_inner("@kill 0"), 2);
+        assert_eq!(shell.execute_shell_inner(&format!("@kill {pid} extra")), 2);
+        assert_eq!(shell.execute_shell_inner(&format!("@kill {unknown}")), 1);
+        assert_eq!(shell.execute_shell_inner("@wait -1"), 2);
+        assert_eq!(shell.execute_shell_inner(&format!("@wait {pid} {pid}")), 2);
         assert_eq!(
-            shell.execute_shell_inner(&format!("wait {pid} {unknown}")),
+            shell.execute_shell_inner(&format!("@wait {pid} {unknown}")),
             1
         );
         assert_eq!(shell.jobs.len(), 1);
@@ -2813,15 +3000,15 @@ mod tests {
         let shell = &mut guard.0;
         let pid = add_test_job(shell, "sleep");
 
-        assert_eq!(shell.execute_line(&format!("KILL {pid}")), 0);
-        assert_ne!(shell.execute_line(&format!("WAIT {pid}")), 0);
+        assert_eq!(shell.execute_line(&format!("@KILL {pid}")), 0);
+        assert_ne!(shell.execute_line(&format!("@WAIT {pid}")), 0);
         assert!(shell.jobs.is_empty());
-        assert_eq!(shell.execute_shell_inner(&format!("kill {pid}")), 1);
+        assert_eq!(shell.execute_shell_inner(&format!("@kill {pid}")), 1);
 
         let finished = add_test_job(shell, "success");
         assert!(shell.jobs[0].wait().unwrap().success());
-        assert_eq!(shell.execute_shell_inner(&format!("kill {finished}")), 1);
-        assert_eq!(shell.execute_shell_inner(&format!("wait {finished}")), 0);
+        assert_eq!(shell.execute_shell_inner(&format!("@kill {finished}")), 1);
+        assert_eq!(shell.execute_shell_inner(&format!("@wait {finished}")), 0);
         assert!(shell.jobs.is_empty());
     }
 
@@ -2835,7 +3022,7 @@ mod tests {
         let failure = add_test_job(shell, "fail");
 
         assert_eq!(
-            shell.execute_shell_inner(&format!("wait {failure} {success}")),
+            shell.execute_shell_inner(&format!("@wait {failure} {success}")),
             7
         );
         assert_eq!(shell.jobs.len(), 1);
@@ -2857,15 +3044,15 @@ mod tests {
             .unwrap();
         assert_eq!(String::from_utf8(output).unwrap(), format!("{remaining}\n"));
 
-        assert_eq!(shell.execute_shell_inner(&format!("kill {remaining}")), 0);
-        assert_ne!(shell.execute_shell_inner("wait"), 0);
+        assert_eq!(shell.execute_shell_inner(&format!("@kill {remaining}")), 0);
+        assert_ne!(shell.execute_shell_inner("@wait"), 0);
         assert!(shell.jobs.is_empty());
 
         add_test_job(shell, "fail");
         add_test_job(shell, "success");
-        assert_eq!(shell.execute_shell_inner("wait"), 7);
+        assert_eq!(shell.execute_shell_inner("@wait"), 7);
         assert!(shell.jobs.is_empty());
-        assert_eq!(shell.execute_shell_inner("wait"), 0);
+        assert_eq!(shell.execute_shell_inner("@wait"), 0);
     }
 
     #[test]
@@ -2880,17 +3067,17 @@ mod tests {
         let interrupt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         shell.interrupt = Some(interrupt.clone());
 
-        assert_eq!(shell.execute_shell_inner("wait"), 130);
-        assert_eq!(shell.execute_shell_inner(&format!("wait {second}")), 130);
+        assert_eq!(shell.execute_shell_inner("@wait"), 130);
+        assert_eq!(shell.execute_shell_inner(&format!("@wait {second}")), 130);
         assert_eq!(
             shell.jobs.iter().map(|job| job.id()).collect::<Vec<_>>(),
             vec![first, second]
         );
 
         interrupt.store(false, Ordering::SeqCst);
-        assert_eq!(shell.execute_shell_inner(&format!("kill {first}")), 0);
-        assert_eq!(shell.execute_shell_inner(&format!("kill {second}")), 0);
-        assert_ne!(shell.execute_shell_inner("wait"), 0);
+        assert_eq!(shell.execute_shell_inner(&format!("@kill {first}")), 0);
+        assert_eq!(shell.execute_shell_inner(&format!("@kill {second}")), 0);
+        assert_ne!(shell.execute_shell_inner("@wait"), 0);
         assert!(shell.jobs.is_empty());
     }
 
@@ -2918,12 +3105,12 @@ mod tests {
         let pid = shell.jobs[0].id();
         let output = directory.0.join("jobs.txt");
         let quoted = shlex::try_quote(output.to_str().unwrap()).unwrap();
-        assert_eq!(shell.execute_line(&format!("jobs -l > {quoted}")), 0);
+        assert_eq!(shell.execute_line(&format!("@jobs -l > {quoted}")), 0);
         assert_eq!(
             std::fs::read_to_string(&output).unwrap(),
             format!("{pid}\n")
         );
-        assert_eq!(shell.execute_line(&format!("wait {pid}")), 0);
+        assert_eq!(shell.execute_line(&format!("@wait {pid}")), 0);
         assert!(shell.jobs.is_empty());
     }
 
@@ -3132,12 +3319,12 @@ mod tests {
         .unwrap();
         let mut terminal = TestPty::new(&directory);
         terminal.expect("RASH-PTY>");
-        terminal.send(b"run folder/cancel.lua");
+        terminal.send(b"@run folder/cancel.lua");
         terminal.expect("folder/cancel.lua");
         terminal.send(b"\x03");
         terminal.expect("RASH-PTY>");
 
-        terminal.send(b"run folder/ma\t\r");
+        terminal.send(b"@run folder/ma\t\r");
         terminal.expect("RASH_PTY_PATH_EXECUTED");
         terminal.expect("RASH-PTY>");
         terminal.send(b"rash_unique_a\t\r");
@@ -3178,7 +3365,7 @@ mod tests {
             ("-g 0 -p 0 -H 7".to_string(), 840),
             (format!("{pattern} -g 0"), 4320),
         ] {
-            terminal.send(format!("run {script} {arguments}\r").as_bytes());
+            terminal.send(format!("@run {script} {arguments}\r").as_bytes());
             terminal.expect(&format!("Total cells: {total}"));
             terminal.expect("RASH-PTY>");
         }
@@ -3191,7 +3378,7 @@ mod tests {
                 pixel_height: 0,
             })
             .unwrap();
-        terminal.send(format!("run {script} {pattern} -g 0\r").as_bytes());
+        terminal.send(format!("@run {script} {pattern} -g 0\r").as_bytes());
         terminal.expect("Total cells: 3201");
         terminal.expect("RASH-PTY>");
         terminal.send(b"\x04");
@@ -3217,13 +3404,39 @@ mod tests {
             .join("examples")
             .join("analog_clock.lua");
         let script = shlex::try_quote(script.to_str().unwrap()).unwrap();
-        terminal.send(format!("run {script}\r").as_bytes());
+        terminal.send(format!("@run {script}\r").as_bytes());
         terminal.expect("Ctrl+C to exit");
         terminal.expect("Ctrl+C to exit");
         terminal.send(b"\x03");
         terminal.expect("RASH-PTY>");
-        terminal.send(b"println clock-stopped\r");
+        terminal.send(b"@println clock-stopped\r");
         terminal.expect("clock-stopped");
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"\x04");
+        terminal.expect("test result: ok.");
+        terminal.expect_success();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn watch_runs_repeatedly_and_stops_on_ctrl_c() {
+        let directory = TestDirectory::new();
+        let mut terminal = TestPty::new(&directory);
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"@watch -n 0.1 @println RASH_WATCH_TICK\r");
+        terminal.expect("RASH_WATCH_TICK");
+        terminal.expect("RASH_WATCH_TICK");
+        terminal.expect("RASH_WATCH_TICK");
+        terminal.send(b"\x03");
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"@watch -n 0.1 '@println CHAIN_A; @println CHAIN_B'\r");
+        terminal.expect("CHAIN_B");
+        terminal.expect("CHAIN_B");
+        terminal.expect("CHAIN_B");
+        terminal.send(b"\x03");
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"@println watch-stopped\r");
+        terminal.expect("watch-stopped");
         terminal.expect("RASH-PTY>");
         terminal.send(b"\x04");
         terminal.expect("test result: ok.");
@@ -3234,58 +3447,60 @@ mod tests {
     fn history_records_displays_searches_and_replays() {
         let directory = TestDirectory::new();
         let mut shell = test_shell(&directory);
-        assert_eq!(shell.execute_line("alias value=pwd"), 0);
-        assert_eq!(shell.execute_line("alias other=pwd"), 0);
+        assert_eq!(shell.execute_line("@alias value=pwd"), 0);
+        assert_eq!(shell.execute_line("@alias other=pwd"), 0);
         shell.history.add("literal 100%_\\path", "cwd", 0).unwrap();
 
         let output = history_output(&mut shell, &[]);
         assert_eq!(
             output,
-            "1 alias value=pwd\n2 alias other=pwd\n3 literal 100%_\\path\n"
+            "1 @alias value=pwd\n2 @alias other=pwd\n3 literal 100%_\\path\n"
         );
         for mode in ["search", "prefix"] {
             assert_eq!(
-                history_output(&mut shell, &[mode, "alias"]),
-                "1 alias value=pwd\n2 alias other=pwd\n"
+                history_output(&mut shell, &[mode, "@alias"]),
+                "1 @alias value=pwd\n2 @alias other=pwd\n"
             );
         }
         assert_eq!(
             history_output(&mut shell, &["fuzzy", "alias"]),
-            "1 alias value=pwd\n2 alias other=pwd\n"
+            "1 @alias value=pwd\n2 @alias other=pwd\n"
         );
         assert!(history_output(&mut shell, &["search", "100%_\\"]).contains("literal 100%_\\path"));
         assert!(!history_output(&mut shell, &["search", "100%X"]).contains("literal"));
-        assert!(history_output(&mut shell, &["prefix", "alias v"]).contains("alias value=pwd"));
-        assert!(history_output(&mut shell, &["fuzzy", "a v p"]).contains("alias value=pwd"));
+        assert!(history_output(&mut shell, &["prefix", "@alias v"]).contains("@alias value=pwd"));
+        assert!(history_output(&mut shell, &["fuzzy", "a v p"]).contains("@alias value=pwd"));
         assert_eq!(
             expand_history("!!", &shell.history).unwrap().unwrap(),
             "literal 100%_\\path"
         );
         assert_eq!(
-            expand_history("!alias", &shell.history).unwrap().unwrap(),
-            "alias other=pwd"
+            expand_history("!@alias", &shell.history).unwrap().unwrap(),
+            "@alias other=pwd"
         );
         assert_eq!(
-            expand_history("!alias v", &shell.history).unwrap().unwrap(),
-            "alias value=pwd"
+            expand_history("!@alias v", &shell.history)
+                .unwrap()
+                .unwrap(),
+            "@alias value=pwd"
         );
 
         let first = shell
             .history
-            .search("alias value", SearchMode::Prefix, 1)
+            .search("@alias value", SearchMode::Prefix, 1)
             .unwrap()[0]
             .0;
         assert_eq!(
             expand_history(&format!("!{first}"), &shell.history)
                 .unwrap()
                 .unwrap(),
-            "alias value=pwd"
+            "@alias value=pwd"
         );
         assert!(expand_history("!missing", &shell.history).is_err());
         assert_eq!(shell.execute_line(&format!("!{first}")), 0);
         assert_eq!(
             expand_history("!!", &shell.history).unwrap().unwrap(),
-            "alias value=pwd"
+            "@alias value=pwd"
         );
 
         let reopened = test_shell(&directory);
@@ -3311,19 +3526,19 @@ mod tests {
         let export = directory.0.join("export.txt");
         history_output(&mut shell, &["export", export.to_str().unwrap()]);
         assert_eq!(std::fs::read_to_string(&export).unwrap(), "second\nthird\n");
-        assert_eq!(shell.execute_line("history off"), 0);
+        assert_eq!(shell.execute_line("@history off"), 0);
         shell.history.add("secret", "cwd", 0).unwrap();
         assert!(!history_output(&mut shell, &[]).contains("secret"));
-        assert_eq!(shell.execute_line("history clear"), 0);
+        assert_eq!(shell.execute_line("@history clear"), 0);
         assert!(history_output(&mut shell, &[]).is_empty());
         history_output(&mut shell, &["on"]);
         history_output(&mut shell, &["import", export.to_str().unwrap()]);
         assert!(history_output(&mut shell, &[]).contains("second"));
         assert!(history_output(&mut shell, &[]).contains("third"));
-        assert_eq!(shell.execute_line("history clear"), 0);
+        assert_eq!(shell.execute_line("@history clear"), 0);
         assert!(history_output(&mut shell, &[]).is_empty());
         shell.history.add("retained until clear", "cwd", 0).unwrap();
-        assert_eq!(shell.execute_line("history clear;"), 0);
+        assert_eq!(shell.execute_line("@history clear;"), 0);
         assert!(history_output(&mut shell, &[]).is_empty());
     }
 
@@ -3496,7 +3711,7 @@ mod tests {
         let directory = TestDirectory::new();
         let mut shell = test_shell(&directory);
         shell.history = History::new(&directory.0);
-        assert_eq!(shell.execute_line("history"), 1);
+        assert_eq!(shell.execute_line("@history"), 1);
         assert!(shell.history.add("command", "cwd", 0).is_err());
     }
 
@@ -3515,7 +3730,7 @@ mod tests {
         let folder = directory.0.join("nested folder");
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("example script.lua"), "os.exit(7)").unwrap();
-        let line = "run 'nested folder/exa";
+        let line = "@run 'nested folder/exa";
         let (start, candidates) = shell.completion_state().complete(line, line.len());
         assert_eq!(candidates.len(), 1);
         let command = format!("{}{}", &line[..start], candidates[0].replacement);
@@ -3528,12 +3743,12 @@ mod tests {
         let mut shell = test_shell(&directory);
         std::fs::write(
             directory.0.join("outer.lua"),
-            "assert(rash.run('alias outer=pwd') == 0)\nos.exit(rash.run(\"run 'nested script.lua'\"))\n",
+            "assert(rash.run('@alias outer=pwd') == 0)\nos.exit(rash.run(\"@run 'nested script.lua'\"))\n",
         )
         .unwrap();
         std::fs::write(
             directory.0.join("nested script.lua"),
-            "assert(rash.run('alias nested=pwd') == 0)\n",
+            "assert(rash.run('@alias nested=pwd') == 0)\n",
         )
         .unwrap();
         assert_eq!(shell.execute_script(&directory.0.join("outer.lua"), &[]), 0);
@@ -3547,7 +3762,7 @@ mod tests {
         let directory = TestDirectory::new();
         let mut shell = test_shell(&directory);
         let script = directory.0.join("recursive.lua");
-        std::fs::write(&script, "os.exit(rash.run('run recursive.lua'))\n").unwrap();
+        std::fs::write(&script, "os.exit(rash.run('@run recursive.lua'))\n").unwrap();
         assert_eq!(shell.execute_script(&script, &[]), 1);
         assert_eq!(shell.script_depth, 0);
     }
@@ -3559,7 +3774,7 @@ mod tests {
         let mut shell = test_shell(&directory);
         shell.cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(
-            shell.execute_line(r#"run "examples\\\\\\\\quicksort.lua" 5"#),
+            shell.execute_line(r#"@run "examples\\\\\\\\quicksort.lua" 5"#),
             0
         );
     }
@@ -3571,7 +3786,7 @@ mod tests {
         let mut shell = test_shell(&directory);
         shell.cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(
-            shell.execute_line(r#"run "examples\\\\game_of_life.lua" -w 2 -H 2 -p 0 -g 0"#),
+            shell.execute_line(r#"@run "examples\\\\game_of_life.lua" -w 2 -H 2 -p 0 -g 0"#),
             0
         );
     }
@@ -3583,7 +3798,7 @@ mod tests {
         let mut shell = test_shell(&directory);
         shell.cwd = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(
-            shell.execute_line(r#"run "examples\\\\bsp_dungeon.lua" -W 5 -H 5 -s 1"#),
+            shell.execute_line(r#"@run "examples\\\\bsp_dungeon.lua" -W 5 -H 5 -s 1"#),
             0
         );
     }

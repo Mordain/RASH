@@ -75,7 +75,7 @@ for i = 1, 3 do
     print(i)
 end
 
-local status = rash.run("pwd")
+local status = rash.run("@pwd")
 if status ~= 0 then os.exit(status) end
 ```
 
@@ -89,15 +89,15 @@ status. See [docs/lua.md](docs/lua.md) for the Lua API and examples.
 The interactive shell and `-c` share command parsing and dispatch:
 
 ```text
-pwd
-cd "some folder"
+@pwd
+@cd "some folder"
 echo "hello" | findstr hello
-pwd && print "success"
-pwd || print "failed"
-print "first"; print "second"
-history search echo
-history prefix cd
-history fuzzy p w d
+@pwd && @print "success"
+@pwd || @print "failed"
+@print "first"; @print "second"
+@history search echo
+@history prefix @cd
+@history fuzzy p w d
 ```
 
 Press **Ctrl+C** to interrupt the current command or cancel the current input;
@@ -108,33 +108,36 @@ executables on `PATH`, local `.lua` scripts, and filesystem paths. `$NAME`
 completes environment variables. On Windows, completed ordinary paths
 use `/` separators to avoid escaped backslashes. Use the **Up** and **Down**
 arrow keys to browse persisted command history and
-press Enter to run the recalled command. `history` displays entries oldest
+press Enter to run the recalled command. `@history` displays entries oldest
 first with numeric IDs;
 `!ID` replays that entry, `!!` repeats the latest command, and `!PREFIX`
 repeats the latest command starting with that prefix. **Left** and **Right**
 move the edit cursor; **Home** and **End** jump to the command's beginning and
 end.
 
-Built-ins: `CD`, `PWD`,
-`PRINT`, `PRINTLN`, `SET`, `UNSET`,
-`ENV`, `CONFIG`, `STATUS`, `HISTORY`, `ALIAS`, `HELP`, `JOBS`, `WAIT`, `KILL`,
-`RUN`, and `EXIT`. `RUN FILE.lua [ARGS...]` runs a Lua script from the
-current shell. `PRINT` concatenates its arguments without a separator or newline;
-`PRINTLN` does the same and adds a newline. `CONFIG` shows the shell version, working directory, prompt
+All built-ins require a leading `@`. Unprefixed names resolve to aliases,
+BusyBox applets, or external commands instead. This is a breaking change:
+update existing scripts, startup files, aliases, and recalled history commands
+that invoke built-ins. Built-ins: `@CD`, `@PWD`,
+`@PRINT`, `@PRINTLN`, `@SET`, `@UNSET`,
+`@ENV`, `@CONFIG`, `@STATUS`, `@HISTORY`, `@ALIAS`, `@HELP`, `@JOBS`, `@WAIT`, `@KILL`, `@WATCH`,
+`@RUN`, and `@EXIT`. `@RUN FILE.lua [ARGS...]` runs a Lua script from the
+current shell. `@PRINT` concatenates its arguments without a separator or newline;
+`@PRINTLN` does the same and adds a newline. `@CONFIG` shows the shell version, working directory, prompt
 template, configuration and startup paths and their status, history settings,
-and BusyBox availability. Use `CONFIG SHELL`, `CONFIG CONFIGURATION`,
-`CONFIG HISTORY`, or `CONFIG BUSYBOX` to display one section. The BusyBox
+and BusyBox availability. Use `@CONFIG SHELL`, `@CONFIG CONFIGURATION`,
+`@CONFIG HISTORY`, or `@CONFIG BUSYBOX` to display one section. The BusyBox
 executable is shown as configured (a command name is looked up on `PATH`).
-`ALIAS` lists current aliases in name order; `ALIAS name=` removes an alias.
-`STATUS` reports the process, RASH version, Lua runtime and scripting details,
+`@ALIAS` lists current aliases in name order; `@ALIAS name=` removes an alias.
+`@STATUS` reports the process, RASH version, Lua runtime and scripting details,
 and sampled resident code and data memory on Windows and Linux.
 
 External command arguments follow `shlex` quoting rules. Use `|` to connect
 external commands, including BusyBox applets, with streaming operating-system
-pipes. `PRINT`, `PRINTLN`, `PWD`, `ENV`, `SET` (listing), `CONFIG`, `STATUS`, `HISTORY` (listing and
-searches), `ALIAS` (listing), `HELP`, and `JOBS` can also be pipeline stages;
+pipes. `@PRINT`, `@PRINTLN`, `@PWD`, `@ENV`, `@SET` (listing), `@CONFIG`, `@STATUS`, `@HISTORY` (listing and
+searches), `@ALIAS` (listing), `@HELP`, and `@JOBS` can also be pipeline stages;
 their output is streamed. Lua scripts may also be stages, either as `file.lua`
-or `run file.lua`. Lua stages run in separate RASH processes: they inherit the
+or `@run file.lua`. Lua stages run in separate RASH processes: they inherit the
 current environment, working directory and aliases, but their shell-state
 changes do not affect the parent. Other built-ins cannot currently be pipeline
 stages. The pipeline status is the last stage's status; a command
@@ -146,9 +149,11 @@ Input and standard-error redirection,
 descriptor duplication, and background jobs with redirection are not yet
 supported.
 
-Use `JOBS -l` to list tracked background process IDs, `WAIT [PID...]` to
-collect selected jobs (or all jobs with no IDs), and `KILL PID` to terminate a
-tracked job. `WAIT` reports failed jobs and `KILL` reports termination errors.
+Use `@JOBS -l` to list tracked background process IDs, `@WAIT [PID...]` to
+collect selected jobs (or all jobs with no IDs), and `@KILL PID` to terminate a
+tracked job. `@WAIT` reports failed jobs and `@KILL` reports termination errors.
+Use `@watch -n 1 @status` to repeat a command every second; omit `-n` for
+the default two-second interval. Press Ctrl+C to stop.
 
 ## Configuration
 
@@ -164,8 +169,8 @@ on any platform. The config file, startup script, and history database all use
 that directory.
 
 When BusyBox is on `PATH`, its available applets take precedence over matching
-non-internal commands, including `PWD` and `ENV`; internal commands such as
-`PRINT` and `CD` take precedence over applets. Set `shell.busybox` to a binary path
+unprefixed aliases and external commands. Prefixed built-ins such as `@PWD` and
+`@CD` always select RASH built-ins. Set `shell.busybox` to a binary path
 to use a different BusyBox executable, or to `false` to disable this behavior.
 
 Example:
@@ -197,9 +202,9 @@ Existing `startup.bas` files are left untouched but are not run. Startup scripts
 execute with the user's permissions.
 
 History is stored in SQLite in the same configuration directory. Run
-`history off` to stop recording for the current session and `history on` to
-resume, `history clear` to clear entries, or `history export FILE` /
-`history import FILE` to transfer commands. Import requires recording to be
+`@history off` to stop recording for the current session and `@history on` to
+resume, `@history clear` to clear entries, or `@history export FILE` /
+`@history import FILE` to transfer commands. Import requires recording to be
 enabled. When recording a command, exact duplicates are condensed to their most
 recent occurrence. History stores command text, timestamps, working directories,
 and statuses; do not enter secrets unless recording is disabled. The earlier
@@ -207,7 +212,7 @@ and statuses; do not enter secrets unless recording is disabled. The earlier
 
 ## Example: Analog clock
 
-Run `run examples/analog_clock.lua` in RASH for a live local-time clock. It
+Run `@run examples/analog_clock.lua` in RASH for a live local-time clock. It
 adapts to terminal resizing; press Ctrl+C to stop. When output is redirected,
 it prints one clock frame at a default size.
 

@@ -9,7 +9,10 @@ struct ResidentMemory {
 
 pub fn write_status(cwd: &Path, args: &[String], output: &mut dyn Write) -> io::Result<()> {
     if !args.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: status"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "usage: @status",
+        ));
     }
     let executable = std::env::current_exe()?;
     let lua_version: String = mlua::Lua::new()

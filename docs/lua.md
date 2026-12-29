@@ -1,7 +1,7 @@
 # Lua scripting
 
 RASH embeds Lua 5.4. Run `rash script.lua [ARGS...]`, enter
-`run script.lua [ARGS...]` in the shell, or execute source with
+`@run script.lua [ARGS...]` in the shell, or execute source with
 `rash -l 'print("hello")'`. `rash --check script.lua` checks syntax without
 executing the script. UTF-8 BOMs and first-line shebangs are accepted.
 
@@ -14,7 +14,7 @@ Lua runtime errors and syntax errors return a nonzero status.
 Lua scripts are not sandboxed: standard file and process APIs run with the
 current user's permissions. Native C module loading is disabled by the
 embedding library. `os.execute` and `io.popen` can invoke a system shell.
-Use `status` in the shell to display the embedded Lua language version and
+Use `@status` in the shell to display the embedded Lua language version and
 other process and scripting details.
 
 ## RASH functions
@@ -59,6 +59,6 @@ other process and scripting details.
 
 Explicit script paths are interpreted as Lua regardless of extension, except
 `.bas` files, which are rejected. Direct shell invocation recognizes `.lua`
-files; use `run` for an extensionless script. Interactive startup runs
+files; use `@run` for an extensionless script. Interactive startup runs
 `startup.lua` from the configuration directory if it exists.
 Existing `startup.bas` files are not changed or run.
