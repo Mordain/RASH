@@ -93,6 +93,14 @@ impl PipelineOutput {
             Self::Pipe(pipe) => Stdio::from(pipe),
         }
     }
+
+    fn try_clone_stdio(&self) -> io::Result<Stdio> {
+        match self {
+            Self::Stdout => Ok(Stdio::inherit()),
+            Self::File(file) => Ok(Stdio::from(file.try_clone()?)),
+            Self::Pipe(pipe) => Ok(Stdio::from(pipe.try_clone()?)),
+        }
+    }
 }
 
 impl Write for PipelineOutput {
@@ -770,6 +778,7 @@ impl Shell {
         enum Stage {
             Builtin(Vec<String>),
             External(String, Box<Command>),
+            ShellExternal(Vec<String>),
         }
 
         let is_pipeline = stages.len() > 1;
@@ -848,12 +857,11 @@ impl Shell {
                 eprintln!("rash: {name}: command is not supported in a pipeline");
                 return 1;
             }
-            let command = self.busybox_command(&tokens).unwrap_or_else(|| {
-                let mut command = Command::new(&tokens[0]);
-                command.args(&tokens[1..]);
-                command
-            });
-            commands.push((Stage::External(name, Box::new(command)), redirects));
+            let stage = match self.busybox_command(&tokens) {
+                Some(command) => Stage::External(name, Box::new(command)),
+                None => Stage::ShellExternal(tokens),
+            };
+            commands.push((stage, redirects));
         }
 
         let count = commands.len();
@@ -874,7 +882,10 @@ impl Shell {
         let mut children: Vec<Child> = Vec::new();
         let mut builtins = Vec::new();
         let mut last_status = 0;
-        let final_external = matches!(commands.last(), Some((Stage::External(..), _)));
+        let final_external = matches!(
+            commands.last(),
+            Some((Stage::External(..) | Stage::ShellExternal(..), _))
+        );
         let mut output = output;
         for (index, (stage, redirects)) in commands.into_iter().enumerate() {
             if self.interrupted() {
@@ -932,6 +943,16 @@ impl Shell {
                         Err(error) => {
                             eprintln!("rash: {name}: {error}");
                             drop(command);
+                            terminate_pipeline(&mut children);
+                            return 127;
+                        }
+                    }
+                }
+                Stage::ShellExternal(tokens) => {
+                    match spawn_shell_external(&tokens, input.as_ref(), Some(&destination)) {
+                        Ok(child) => children.push(child),
+                        Err(error) => {
+                            eprintln!("rash: {}: {error}", tokens[0]);
                             terminate_pipeline(&mut children);
                             return 127;
                         }
@@ -1349,10 +1370,7 @@ impl Shell {
 
     fn execute_external(&mut self, command: &[String]) -> i32 {
         if command.len() > 1 && command.last().map(String::as_str) == Some("&") {
-            match Command::new(&command[0])
-                .args(&command[1..command.len() - 1])
-                .spawn()
-            {
+            match spawn_shell_external(&command[..command.len() - 1], None, None) {
                 Ok(child) => {
                     self.jobs.push(child);
                     0
@@ -1363,9 +1381,12 @@ impl Shell {
                 }
             }
         } else {
-            let mut process = Command::new(&command[0]);
-            process.args(&command[1..]);
-            match self.execute_foreground(process) {
+            if self.interrupted() {
+                return 130;
+            }
+            match spawn_shell_external(command, None, None)
+                .and_then(|mut child| finish_foreground(&mut child, self.interrupt.as_deref()))
+            {
                 Ok(status) => status,
                 Err(error) => {
                     eprintln!("rash: {}: {}", command[0], error);
@@ -1464,6 +1485,72 @@ impl Shell {
     }
 }
 
+fn spawn_shell_external(
+    tokens: &[String],
+    input: Option<&io::PipeReader>,
+    output: Option<&PipelineOutput>,
+) -> io::Result<Child> {
+    let spawn = |program: &std::ffi::OsStr| -> io::Result<io::Result<Child>> {
+        let mut command = Command::new(program);
+        command.args(&tokens[1..]);
+        if let Some(input) = input {
+            command.stdin(input.try_clone()?);
+        }
+        if let Some(output) = output {
+            command.stdout(output.try_clone_stdio()?);
+        }
+        Ok(command.spawn())
+    };
+    let error = match spawn(tokens[0].as_ref())? {
+        Ok(child) => return Ok(child),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => error,
+        Err(error) => return Err(error),
+    };
+
+    #[cfg(windows)]
+    {
+        let program = Path::new(&tokens[0]);
+        let known_extension = program.extension().is_some_and(|extension| {
+            ["bat", "cmd", "com", "exe"]
+                .iter()
+                .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+        });
+        if !known_extension {
+            let directories: Vec<PathBuf> =
+                if program.is_absolute() || program.components().count() > 1 {
+                    vec![PathBuf::new()]
+                } else {
+                    let mut directories = vec![PathBuf::from(".")];
+                    if let Some(paths) = env::var_os("PATH") {
+                        directories.extend(env::split_paths(&paths));
+                    }
+                    directories
+                };
+            for extension in [".bat", ".cmd", ".com", ".exe"] {
+                for directory in &directories {
+                    let mut candidate = directory.join(program).into_os_string();
+                    candidate.push(extension);
+                    match fs::metadata(&candidate) {
+                        Ok(metadata) if metadata.is_file() => match spawn(&candidate)? {
+                            Ok(child) => return Ok(child),
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                            Err(error) => return Err(error),
+                        },
+                        Ok(_) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+        }
+    }
+    Err(error)
+}
+
 pub(crate) fn run_foreground(
     mut command: Command,
     interrupt: Option<&AtomicBool>,
@@ -1472,10 +1559,14 @@ pub(crate) fn run_foreground(
         return Ok(130);
     }
     let mut child = command.spawn()?;
-    match wait_foreground(&mut child, interrupt)? {
+    finish_foreground(&mut child, interrupt)
+}
+
+fn finish_foreground(child: &mut Child, interrupt: Option<&AtomicBool>) -> io::Result<i32> {
+    match wait_foreground(child, interrupt)? {
         Some(status) => Ok(status.code().unwrap_or(1)),
         None => {
-            stop_child(&mut child)?;
+            stop_child(child)?;
             Ok(130)
         }
     }

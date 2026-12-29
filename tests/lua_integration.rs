@@ -144,6 +144,129 @@ fn shell_print_builtins_concatenate_without_evaluating_expressions() {
     assert_eq!(success(&rash(&["-c", "println"])), "\n");
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_commands_fall_back_to_common_executable_extensions() {
+    let directory = TestDirectory::new();
+    let first = directory.0.join("first path");
+    let second = directory.0.join("second path");
+    std::fs::create_dir(&first).unwrap();
+    std::fs::create_dir(&second).unwrap();
+    std::fs::write(
+        directory.0.join("config.toml"),
+        "[shell]\nbusybox = false\n",
+    )
+    .unwrap();
+    std::fs::write(
+        first.join("rash_fallback.cmd"),
+        "@echo off\r\necho CMD:%~1:%~2\r\n",
+    )
+    .unwrap();
+    let path = std::env::join_paths([first.clone(), second.clone()].into_iter().chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let run = |command: &str| {
+        rash_command(&directory)
+            .env("PATH", &path)
+            .args(["-c", command])
+            .output()
+            .unwrap()
+    };
+
+    assert_eq!(
+        success(&run("rash_fallback 'hello world' two")),
+        "CMD:hello world:two\n"
+    );
+    std::fs::write(
+        second.join("rash_fallback.bat"),
+        "@echo off\r\necho BAT:%~1:%~2\r\n",
+    )
+    .unwrap();
+    assert_eq!(
+        success(&run("rash_fallback 'hello world' two")),
+        "BAT:hello world:two\n"
+    );
+
+    let explicit = shlex::try_quote(second.join("rash_fallback").to_str().unwrap())
+        .unwrap()
+        .into_owned();
+    assert_eq!(success(&run(&format!("{explicit} x y"))), "BAT:x:y\n");
+    let explicit_cmd = shlex::try_quote(first.join("rash_fallback.cmd").to_str().unwrap())
+        .unwrap()
+        .into_owned();
+    assert_eq!(success(&run(&format!("{explicit_cmd} x y"))), "CMD:x:y\n");
+    assert_eq!(
+        success(&run("rash_fallback x y | findstr BAT")),
+        "BAT:x:y\n"
+    );
+    assert_eq!(
+        success(&run("alias shortcut=rash_fallback; shortcut x y")),
+        "BAT:x:y\n"
+    );
+    std::fs::write(
+        first.join("rash_filter.cmd"),
+        "@echo off\r\nfindstr needle\r\n",
+    )
+    .unwrap();
+    assert_eq!(success(&run("println needle | rash_filter")), "needle\n");
+    let output_file = directory.0.join("redirected.txt");
+    let output_path = shlex::try_quote(output_file.to_str().unwrap()).unwrap();
+    assert_eq!(
+        success(&run(&format!("rash_fallback x y > {output_path}"))),
+        ""
+    );
+    assert_eq!(text(&std::fs::read(output_file).unwrap()), "BAT:x:y\n");
+    assert_eq!(success(&run("rash_fallback x y &; wait")), "BAT:x:y\n");
+
+    std::fs::write(
+        first.join("rash_failure.bat"),
+        "@echo off\r\necho failed-once\r\nexit /b 7\r\n",
+    )
+    .unwrap();
+    std::fs::write(
+        first.join("rash_failure.cmd"),
+        "@echo off\r\necho should-not-run\r\n",
+    )
+    .unwrap();
+    let output = run("rash_failure");
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(text(&output.stdout), "failed-once\n");
+    let output = run("println input | rash_failure");
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(text(&output.stdout), "failed-once\n");
+
+    std::fs::copy(env!("CARGO_BIN_EXE_rash"), first.join("rash_existing.exe")).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_rash"), first.join("rash_com.com")).unwrap();
+    std::fs::write(
+        first.join("rash_existing.bat"),
+        "@echo off\r\necho should-not-run\r\n",
+    )
+    .unwrap();
+    assert!(success(&run("rash_existing --version")).starts_with("rash "));
+    assert!(success(&run("rash_com --version")).starts_with("rash "));
+
+    std::fs::write(
+        directory.0.join("rash_in_current.cmd"),
+        "@echo off\r\necho current-directory\r\n",
+    )
+    .unwrap();
+    let output = rash_command(&directory)
+        .current_dir(&directory.0)
+        .env("PATH", &path)
+        .args(["-c", "rash_in_current"])
+        .output()
+        .unwrap();
+    assert_eq!(success(&output), "current-directory\n");
+    std::fs::write(
+        first.join("rash_absent.exe.bat"),
+        "@echo off\r\necho should-not-run\r\n",
+    )
+    .unwrap();
+    assert_eq!(run("rash_absent.exe").status.code(), Some(127));
+    assert_eq!(run("rash_missing_command").status.code(), Some(127));
+}
+
 #[test]
 fn command_chains_short_circuit_and_return_the_last_executed_status() {
     let directory = TestDirectory::new();

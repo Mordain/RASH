@@ -4,8 +4,14 @@ Commands are split into tokens using `shlex`-compatible quoting. Direct commands
 check built-ins before expanding aliases; an expanded alias is then dispatched
 as an external command or BusyBox applet. Pipeline stages expand aliases before
 checking built-ins, unless the original non-internal command matches a BusyBox applet.
-External programs are searched for on `PATH`, run directly (never through an
-implicit system shell), and inherit the environment.
+External programs are searched for on `PATH` and inherit the environment. If
+starting a command fails because it was not found on Windows, RASH searches the
+current directory and `PATH` with `.bat`, `.cmd`, `.com`, then `.exe` appended,
+in that extension order. An explicit path searches only its own directory.
+Names already ending in one of these extensions are not extended again.
+Existing commands take precedence; a command that starts and exits unsuccessfully
+is not retried. Windows batch files run through the system command interpreter;
+other programs run directly without an implicit system shell.
 
 When BusyBox is available, RASH prefers its installed applets for matching
 non-internal commands, including `PWD` and `ENV`. Internal commands such as
