@@ -2,4 +2,5 @@ target/
 *.sqlite3
 build/
 dist/
-
+pybasic/
+*.exe

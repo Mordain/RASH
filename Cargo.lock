@@ -865,6 +865,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "dirs",
+ "libc",
  "mlua",
  "num-bigint",
  "num-integer",

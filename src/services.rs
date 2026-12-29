@@ -422,6 +422,56 @@ fn parse_options(args: &[Value]) -> Result<Value, String> {
     Ok(object(result))
 }
 
+#[cfg(unix)]
+pub(crate) fn terminal_size() -> io::Result<Option<(u16, u16)>> {
+    use std::os::fd::AsRawFd;
+
+    let stdout = io::stdout();
+    if !stdout.is_terminal() {
+        return Ok(None);
+    }
+    let mut size = std::mem::MaybeUninit::<libc::winsize>::zeroed();
+    // TIOCGWINSZ writes a winsize to the supplied pointer.
+    if unsafe { libc::ioctl(stdout.as_raw_fd(), libc::TIOCGWINSZ, size.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let size = unsafe { size.assume_init() };
+    Ok((size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col, size.ws_row)))
+}
+
+#[cfg(windows)]
+pub(crate) fn terminal_size() -> io::Result<Option<(u16, u16)>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Console::{
+        GetConsoleScreenBufferInfo, CONSOLE_SCREEN_BUFFER_INFO,
+    };
+
+    let stdout = io::stdout();
+    if !stdout.is_terminal() {
+        return Ok(None);
+    }
+    let mut info = std::mem::MaybeUninit::<CONSOLE_SCREEN_BUFFER_INFO>::uninit();
+    // The standard output handle remains owned by the process.
+    if unsafe { GetConsoleScreenBufferInfo(stdout.as_raw_handle(), info.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    let width = i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1;
+    let height = i32::from(info.srWindow.Bottom) - i32::from(info.srWindow.Top) + 1;
+    match (u16::try_from(width), u16::try_from(height)) {
+        (Ok(width), Ok(height)) if width > 0 && height > 0 => Ok(Some((width, height))),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid console window dimensions",
+        )),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn terminal_size() -> io::Result<Option<(u16, u16)>> {
+    Ok(None)
+}
+
 #[cfg(windows)]
 fn enable_ansi() -> Result<bool, String> {
     use windows_sys::Win32::System::Console::{

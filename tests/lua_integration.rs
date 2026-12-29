@@ -1,7 +1,7 @@
 use num_bigint::BigInt;
 use num_traits::Zero;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct TestDirectory(PathBuf);
@@ -75,7 +75,9 @@ fn cli_uses_the_isolated_config_and_history_directory() {
     let directory = TestDirectory::new();
     let config = directory.0.join("config.toml");
     let history = directory.0.join("history.sqlite3");
+    let binary_history = directory.0.join("history.bin");
     std::fs::write(&config, "[shell]\nprompt = 'isolated> '\nbusybox = false\n").unwrap();
+    std::fs::write(&binary_history, b"existing binary history").unwrap();
 
     let output = rash_command(&directory)
         .args(["-c", "config"])
@@ -87,6 +89,10 @@ fn cli_uses_the_isolated_config_and_history_directory() {
     assert!(output.contains(&history.display().to_string()));
     assert!(output.contains(&directory.0.join("startup.lua").display().to_string()));
     assert!(history.is_file());
+    assert_eq!(
+        std::fs::read(binary_history).unwrap(),
+        b"existing binary history"
+    );
 
     let db = rusqlite::Connection::open(&history).unwrap();
     let command: String = db
@@ -136,6 +142,303 @@ fn shell_print_builtins_concatenate_without_evaluating_expressions() {
     );
     assert_eq!(success(&rash(&["-c", "println '1 + 2'"])), "1 + 2\n");
     assert_eq!(success(&rash(&["-c", "println"])), "\n");
+}
+
+#[test]
+fn command_chains_short_circuit_and_return_the_last_executed_status() {
+    let directory = TestDirectory::new();
+    for (command, expected, status) in [
+        ("print A && print B", "AB", 0),
+        ("run && print bad", "", 1),
+        ("run || print B", "B", 0),
+        ("print A || print bad", "A", 0),
+        ("run; print B", "B", 0),
+        ("run && print bad || print C", "C", 0),
+        ("print A || print bad && print B", "AB", 0),
+        ("run || print A && print B", "AB", 0),
+        ("print A && run", "A", 1),
+        ("run && print bad; print B", "B", 0),
+        ("print A;", "A", 0),
+        (
+            "set RASH_CHAIN_TEST=works; print $RASH_CHAIN_TEST",
+            "works",
+            0,
+        ),
+    ] {
+        let output = rash_command(&directory)
+            .args(["-c", command])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{command}");
+        assert_eq!(text(&output.stdout), expected, "{command}");
+    }
+}
+
+#[test]
+fn command_chains_respect_quotes_escapes_comments_and_syntax() {
+    let directory = TestDirectory::new();
+    for (command, expected) in [
+        ("print 'x;&&||'; print '雪'", "x;&&||雪"),
+        (r"print a\;b; print \&\&; print \|\|", "a;b&&||"),
+        ("print A # ; print bad", "A"),
+        ("print A; # && print bad", "A"),
+    ] {
+        let output = rash_command(&directory)
+            .args(["-c", command])
+            .output()
+            .unwrap();
+        assert_eq!(success(&output), expected, "{command}");
+    }
+    for command in [
+        "print leaked &&",
+        "print leaked || # comment",
+        "print leaked; ; print bad",
+        "print leaked; | print bad",
+        "print leaked ||| print bad",
+        "print leaked; print 'unterminated",
+    ] {
+        let output = rash_command(&directory)
+            .args(["-c", command])
+            .output()
+            .unwrap();
+        assert_ne!(output.status.code(), Some(0), "{command}");
+        assert_eq!(text(&output.stdout), "", "{command}");
+        assert!(!output.stderr.is_empty(), "{command}");
+    }
+}
+
+#[test]
+fn command_chains_work_with_pipelines_redirection_and_lua() {
+    let directory = TestDirectory::new();
+    let filter = if cfg!(windows) { "findstr" } else { "grep" };
+    let command = format!("println hello | {filter} hello && print done");
+    let output = rash_command(&directory)
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert_eq!(success(&output), "hello\ndone");
+    let command = format!("println hello | {filter} missing || print fallback");
+    let output = rash_command(&directory)
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert_eq!(success(&output), "fallback");
+
+    let output_path = directory.0.join("chain-output.txt");
+    let skipped_path = directory.0.join("skipped-output.txt");
+    let output_arg = shlex::try_quote(output_path.to_str().unwrap()).unwrap();
+    let skipped_arg = shlex::try_quote(skipped_path.to_str().unwrap()).unwrap();
+    let command = format!(
+        "print one > {output_arg}; print two >> {output_arg}; run && print bad > {skipped_arg}"
+    );
+    let output = rash_command(&directory)
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(output_path).unwrap(), "onetwo");
+    assert!(!skipped_path.exists());
+
+    let output = rash_command(&directory)
+        .args(["-l", "assert(rash.run('run || print lua') == 0)"])
+        .output()
+        .unwrap();
+    assert_eq!(success(&output), "lua");
+}
+
+#[test]
+fn lua_scripts_can_produce_and_consume_pipeline_streams() {
+    let directory = TestDirectory::new();
+    let producer = directory.0.join("pipeline producer.lua");
+    let consumer = directory.0.join("pipeline consumer.lua");
+    std::fs::write(&producer, "io.write('hello\\n')").unwrap();
+    std::fs::write(
+        &consumer,
+        "local line = io.read('*l'); print(string.upper(line) .. ':' .. arg[1])",
+    )
+    .unwrap();
+    let producer = shlex::try_quote(producer.to_str().unwrap()).unwrap();
+    let consumer = shlex::try_quote(consumer.to_str().unwrap()).unwrap();
+    let command = format!("{producer} | run {consumer} argument");
+    let output = rash_command(&directory)
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert_eq!(success(&output), "HELLO:argument\n");
+
+    let command = format!("println hello | {consumer} direct");
+    let output = rash_command(&directory)
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert_eq!(success(&output), "HELLO:direct\n");
+
+    let redirected = directory.0.join("lua-output.txt");
+    let redirected_arg = shlex::try_quote(redirected.to_str().unwrap()).unwrap();
+    let command = format!("println hello | run {consumer} saved > {redirected_arg}");
+    let output = rash_command(&directory)
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert_eq!(success(&output), "");
+    assert_eq!(
+        std::fs::read_to_string(redirected)
+            .unwrap()
+            .replace("\r\n", "\n"),
+        "HELLO:saved\n"
+    );
+
+    let directory_arg = shlex::try_quote(directory.0.to_str().unwrap()).unwrap();
+    let command =
+        format!("cd {directory_arg}; println hello | run 'pipeline consumer.lua' relative");
+    let output = rash_command(&directory)
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert_eq!(success(&output), "HELLO:relative\n");
+
+    let failing = directory.0.join("fail.lua");
+    std::fs::write(&failing, "os.exit(7)").unwrap();
+    let failing = shlex::try_quote(failing.to_str().unwrap()).unwrap();
+    let command = format!("println hello | run {failing}");
+    let output = rash_command(&directory)
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7));
+}
+
+#[test]
+fn lua_pipeline_stages_inherit_shell_state_without_changing_the_parent() {
+    let directory = TestDirectory::new();
+    std::fs::write(
+        directory.0.join("config.toml"),
+        "[environment]\nRASH_PIPELINE_TEST_VALUE = 'configured'\n",
+    )
+    .unwrap();
+    let script = directory.0.join("state.lua");
+    std::fs::write(
+        &script,
+        "assert(rash.run('alias') == 0)\n\
+         assert(rash.run('alias child_only=pwd') == 0)\n\
+         print(os.getenv('RASH_PIPELINE_TEST_VALUE'))\n\
+         assert(os.getenv('RASH_INTERNAL_PIPELINE_STATE') == nil)\n\
+         assert(os.getenv('RASH_INTERNAL_PIPELINE_DIR') == nil)\n\
+         io.read('*a')",
+    )
+    .unwrap();
+    let script = shlex::try_quote(script.to_str().unwrap()).unwrap();
+    let command = format!(
+        "alias session_alias=pwd; set RASH_PIPELINE_TEST_VALUE=changed; \
+         print input | run {script}; alias"
+    );
+    let output = rash_command(&directory)
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    let output = success(&output);
+    assert_eq!(output.matches("session_alias=pwd").count(), 2, "{output}");
+    assert!(output.contains("changed\n"), "{output}");
+    assert!(!output.contains("child_only"), "{output}");
+}
+
+#[test]
+fn builtin_pipeline_output_streams_more_than_a_pipe_buffer() {
+    let directory = TestDirectory::new();
+    let database = directory.0.join("history.sqlite3");
+    let mut db = rusqlite::Connection::open(database).unwrap();
+    db.execute_batch(
+        "CREATE TABLE commands (id INTEGER PRIMARY KEY, command TEXT NOT NULL, \
+         timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, cwd TEXT NOT NULL, status INTEGER);",
+    )
+    .unwrap();
+    let transaction = db.transaction().unwrap();
+    for index in 0..1500 {
+        let command = format!("{index:04}-{}", "x".repeat(1024));
+        transaction
+            .execute(
+                "INSERT INTO commands (command, cwd, status) VALUES (?1, 'cwd', 0)",
+                [&command],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+    drop(db);
+
+    let script = directory.0.join("count.lua");
+    let marker = directory.0.join("started.txt");
+    let gate = directory.0.join("continue.txt");
+    std::fs::write(
+        &script,
+        "assert(io.read('*l'))\n\
+         local marker = assert(io.open(arg[1], 'w')); marker:write('ready'); marker:close()\n\
+         for i = 1, 1000 do\n\
+           local gate = io.open(arg[2], 'r')\n\
+           if gate then gate:close(); break end\n\
+           rash.sleep(0.01)\n\
+         end\n\
+         local count = 1; for line in io.lines() do count = count + 1 end; print(count)",
+    )
+    .unwrap();
+    let script = shlex::try_quote(script.to_str().unwrap()).unwrap();
+    let marker_arg = shlex::try_quote(marker.to_str().unwrap()).unwrap();
+    let gate_arg = shlex::try_quote(gate.to_str().unwrap()).unwrap();
+    let command = format!("history | run {script} {marker_arg} {gate_arg}");
+    let mut child = rash_command(&directory)
+        .args(["-c", &command])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..500 {
+        if marker.exists() || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if !marker.exists() {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!("consumer did not receive data: {}", text(&output.stderr));
+    }
+    assert!(child.try_wait().unwrap().is_none());
+    std::fs::write(&gate, "continue").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(success(&output), "1500\n");
+
+    let early = directory.0.join("early.lua");
+    std::fs::write(&early, "assert(io.read('*l')); print('done')").unwrap();
+    let early = shlex::try_quote(early.to_str().unwrap()).unwrap();
+    let output = rash_command(&directory)
+        .args(["-c", &format!("history | run {early}")])
+        .output()
+        .unwrap();
+    assert_eq!(success(&output), "done\n");
+    assert!(!text(&output.stderr).to_lowercase().contains("broken pipe"));
+}
+
+#[test]
+fn history_expansion_can_start_a_command_chain() {
+    let directory = TestDirectory::new();
+    let first = rash_command(&directory)
+        .args(["-c", "print first"])
+        .output()
+        .unwrap();
+    assert_eq!(success(&first), "first");
+    let second = rash_command(&directory)
+        .args(["-c", "!! && print later"])
+        .output()
+        .unwrap();
+    assert_eq!(success(&second), "print first && print later\nfirstlater");
+    let db = rusqlite::Connection::open(directory.0.join("history.sqlite3")).unwrap();
+    let commands = db
+        .prepare("SELECT command FROM commands ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(commands, ["print first", "print first && print later"]);
 }
 
 #[test]
@@ -384,6 +687,83 @@ fn migrated_game_of_life_handles_seeds_and_pattern_formats() {
         run_example("game_of_life.lua", &["-w", "0"]).status.code(),
         Some(2)
     );
+}
+
+#[test]
+fn game_of_life_accepts_pattern_arguments_and_sizes_default_field() {
+    let pattern = "examples/life_files/20cQuadratic.rle";
+    let directory = TestDirectory::new();
+    let command = format!("run examples/game_of_life.lua {pattern} -g 0");
+    let output = rash_command(&directory)
+        .args(["-c", &command])
+        .output()
+        .unwrap();
+    let output = success(&output);
+    assert!(
+        output.contains("Pattern: 97x33 | Offset: (0,0)"),
+        "{output}"
+    );
+    assert!(output.contains("Initial living: 20"), "{output}");
+    assert!(output.contains("Total cells: 3201"), "{output}");
+
+    let output = success(&run_example(
+        "game_of_life.lua",
+        &["--file", pattern, "-g", "0", "-x", "2", "-y", "3"],
+    ));
+    assert!(output.contains("Offset: (2,3)"), "{output}");
+    assert!(output.contains("Total cells: 3564"), "{output}");
+
+    let positioned = directory.0.join("positioned pattern.rle");
+    std::fs::write(&positioned, "#P 80 21\nx = 1, y = 1\no!\n").unwrap();
+    let positioned = positioned.to_str().unwrap();
+    for args in [vec![positioned], vec!["--", positioned]] {
+        let output = success(&run_example("game_of_life.lua", &args));
+        assert!(output.contains("Offset: (80,21)"), "{output}");
+        assert!(output.contains("Total cells: 1782"), "{output}");
+    }
+
+    let output = run_example("game_of_life.lua", &[pattern, "--width=96", "-g", "0"]);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("exceed field dimensions"));
+
+    for args in [
+        vec![pattern, "another.rle"],
+        vec!["-f", pattern, pattern],
+        vec![pattern, "--unknown"],
+    ] {
+        let output = run_example("game_of_life.lua", &args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(!output.stderr.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn terminal_size_is_unavailable_for_redirected_output() {
+    let output = rash(&[
+        "-l",
+        "local w, h = rash.terminal_size(); assert(w == nil and h == nil)",
+    ]);
+    success(&output);
+}
+
+#[test]
+fn game_of_life_bounds_frame_and_status_to_detected_screen() {
+    let output = rash(&[
+        "-l",
+        "rash.terminal_size = function() return 15, 8 end; \
+         arg = {'-g', '0', '-p', '0'}; dofile('examples/game_of_life.lua')",
+    ]);
+    let output = success(&output)
+        .replace("\x1b[2J", "")
+        .replace("\x1b[H", "")
+        .replace("\x1b[0m", "");
+    let lines: Vec<_> = output
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    assert_eq!(&lines[..5], &["               "; 5]);
+    assert_eq!(lines[5], "Generation: 0 |");
+    assert!(output.contains("Total cells: 75"), "{output}");
 }
 
 #[test]

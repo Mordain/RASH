@@ -13,6 +13,8 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(name = "rash", version, about = "RASH command shell")]
 struct Cli {
+    #[arg(long, hide = true)]
+    internal_pipeline: bool,
     /// Execute a shell command
     #[arg(short = 'c')]
     command: Option<String>,
@@ -51,7 +53,19 @@ fn main() {
             std::process::exit(status);
         }
     }
-    let mut shell = match shell::Shell::new() {
+    let shell = if cli.internal_pipeline {
+        let directory = std::env::var_os("RASH_INTERNAL_PIPELINE_DIR");
+        let state = std::env::var("RASH_INTERNAL_PIPELINE_STATE");
+        std::env::remove_var("RASH_INTERNAL_PIPELINE_DIR");
+        std::env::remove_var("RASH_INTERNAL_PIPELINE_STATE");
+        match (directory, state) {
+            (Some(directory), Ok(state)) => shell::Shell::new_pipeline(directory.into(), &state),
+            _ => Err("missing pipeline context".into()),
+        }
+    } else {
+        shell::Shell::new()
+    };
+    let mut shell = match shell {
         Ok(shell) => shell,
         Err(error) => {
             eprintln!("{error}");

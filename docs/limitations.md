@@ -24,9 +24,10 @@ the full RASH Shell wishlist.
 - Structured data pipelines, debug breakpoints/stepping, terminal syntax coloring,
   reverse/fuzzy interactive history search, and configurable themes are absent.
 - `&` applies to one external command only. Job control does not implement
-  terminal foreground process groups. Mixed built-in/external pipelines buffer
-  built-in stages, unlike streaming external-only pipelines. Lua
-  scripts cannot be RASH pipeline stages.
+  terminal foreground process groups. Only output built-ins can be pipeline
+  stages. Lua pipeline stages run in separate processes, so their shell-state
+  changes do not affect the parent. Lua scripts still cannot use standalone
+  output redirection.
 - Configuration alias expansion is simple token-prefix replacement; aliases
   and shell functions are not persisted from interactive command entry.
 - Lua `--check` checks syntax but does not execute scripts or validate runtime

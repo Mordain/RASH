@@ -92,6 +92,9 @@ The interactive shell and `-c` share command parsing and dispatch:
 pwd
 cd "some folder"
 echo "hello" | findstr hello
+pwd && print "success"
+pwd || print "failed"
+print "first"; print "second"
 history search echo
 history prefix cd
 history fuzzy p w d
@@ -130,8 +133,11 @@ External command arguments follow `shlex` quoting rules. Use `|` to connect
 external commands, including BusyBox applets, with streaming operating-system
 pipes. `PRINT`, `PRINTLN`, `PWD`, `ENV`, `SET` (listing), `CONFIG`, `STATUS`, `HISTORY` (listing and
 searches), `ALIAS` (listing), `HELP`, and `JOBS` can also be pipeline stages;
-their output is buffered. Other built-ins and Lua scripts cannot currently be
-pipeline stages. The pipeline status is the last stage's status; a command
+their output is streamed. Lua scripts may also be stages, either as `file.lua`
+or `run file.lua`. Lua stages run in separate RASH processes: they inherit the
+current environment, working directory and aliases, but their shell-state
+changes do not affect the parent. Other built-ins cannot currently be pipeline
+stages. The pipeline status is the last stage's status; a command
 that cannot be started reports an error. A single external command may run in
 the background with `&`. Use `> file` to write standard output to a file, or
 `>> file` to append, including on individual pipeline stages. Output
@@ -194,8 +200,19 @@ History is stored in SQLite in the same configuration directory. Run
 `history off` to stop recording for the current session and `history on` to
 resume, `history clear` to clear entries, or `history export FILE` /
 `history import FILE` to transfer commands. Import requires recording to be
-enabled. History stores command text, timestamps, working directories, and
-statuses; do not enter secrets unless recording is disabled.
+enabled. When recording a command, exact duplicates are condensed to their most
+recent occurrence. History stores command text, timestamps, working directories,
+and statuses; do not enter secrets unless recording is disabled. The earlier
+`history.bin` file is left untouched and is not imported automatically.
+
+## Example: Game of Life
+
+Run `rash examples/game_of_life.lua examples/life_files/20cQuadratic.rle` to
+load a pattern, or specify it with `-f FILE`. Unspecified dimensions use the
+terminal size at startup, reserving rows for status. Without a detectable
+terminal, they default to 78 by 20. The field grows beyond these defaults if
+needed for the pattern and its offset, even if it exceeds the screen. Explicit
+`-w` and `-H` dimensions are respected and must be large enough for the pattern.
 
 ## Example: BSP dungeon generator
 

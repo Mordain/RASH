@@ -79,6 +79,67 @@ struct PipelineStage {
     redirects: Vec<OutputRedirection>,
 }
 
+enum PipelineOutput {
+    Stdout,
+    File(fs::File),
+    Pipe(io::PipeWriter),
+}
+
+impl PipelineOutput {
+    fn into_stdio(self) -> Stdio {
+        match self {
+            Self::Stdout => Stdio::inherit(),
+            Self::File(file) => Stdio::from(file),
+            Self::Pipe(pipe) => Stdio::from(pipe),
+        }
+    }
+}
+
+impl Write for PipelineOutput {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Stdout => io::stdout().write(data),
+            Self::File(file) => file.write(data),
+            Self::Pipe(pipe) => pipe.write(data),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Stdout => io::stdout().flush(),
+            Self::File(file) => file.flush(),
+            Self::Pipe(pipe) => pipe.flush(),
+        }
+    }
+}
+
+struct PipelineWriter<'a> {
+    output: &'a mut dyn Write,
+    interrupt: Option<Arc<AtomicBool>>,
+    broken_pipe: bool,
+}
+
+impl Write for PipelineWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if self
+            .interrupt
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        {
+            return Err(io::Error::other("interrupted"));
+        }
+        let result = self.output.write(data);
+        if matches!(&result, Err(error) if error.kind() == io::ErrorKind::BrokenPipe) {
+            self.broken_pipe = true;
+        }
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommandContext {
     Direct,
@@ -123,9 +184,14 @@ pub struct Shell {
 
 impl Shell {
     pub fn new() -> Result<Self, String> {
-        let config_directory = config_dir()?;
+        let mut shell = Self::with_config_directory(config_dir()?);
+        shell.load_config();
+        Ok(shell)
+    }
+
+    fn with_config_directory(config_directory: PathBuf) -> Self {
         let history = History::new(&config_directory.join("history.sqlite3"));
-        let mut shell = Self {
+        Self {
             cwd: env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             aliases: HashMap::new(),
             history,
@@ -139,9 +205,78 @@ impl Shell {
             busybox_applets: HashSet::new(),
             script_depth: 0,
             interrupt: None,
+        }
+    }
+
+    pub fn new_pipeline(config_directory: PathBuf, state: &str) -> Result<Self, String> {
+        let state: serde_json::Value = serde_json::from_str(state)
+            .map_err(|error| format!("invalid pipeline state: {error}"))?;
+        let field = |name| {
+            state
+                .get(name)
+                .ok_or_else(|| format!("missing pipeline state field: {name}"))
         };
-        shell.load_config();
+        let mut shell = Self::with_config_directory(config_directory);
+        shell.aliases = serde_json::from_value(field("aliases")?.clone())
+            .map_err(|error| format!("invalid pipeline aliases: {error}"))?;
+        shell.history.enabled = field("history_enabled")?
+            .as_bool()
+            .ok_or("invalid pipeline history setting")?;
+        shell.history.limit = field("history_limit")?
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .ok_or("invalid pipeline history limit")?;
+        shell.prompt = field("prompt")?
+            .as_str()
+            .ok_or("invalid pipeline prompt")?
+            .to_string();
+        shell.busybox = serde_json::from_value(field("busybox")?.clone())
+            .map_err(|error| format!("invalid pipeline BusyBox setting: {error}"))?;
+        shell.script_depth = field("script_depth")?
+            .as_u64()
+            .and_then(|depth| usize::try_from(depth).ok())
+            .ok_or("invalid pipeline script depth")?;
+        shell.config_status = match field("config_status")?.as_str() {
+            Some("not_found") => ConfigStatus::NotFound,
+            Some("loaded") => ConfigStatus::Loaded,
+            Some("invalid") => ConfigStatus::Invalid,
+            Some("read_error") => ConfigStatus::ReadError,
+            _ => return Err("invalid pipeline configuration status".into()),
+        };
         Ok(shell)
+    }
+
+    fn pipeline_lua_command(&self, script: &str, args: &[String]) -> Result<Command, String> {
+        let config_directory = self
+            .config_path
+            .parent()
+            .ok_or("pipeline configuration path has no parent")?;
+        let state = serde_json::json!({
+            "aliases": self.aliases,
+            "history_enabled": self.history.enabled,
+            "history_limit": self.history.limit,
+            "prompt": self.prompt,
+            "busybox": self.busybox,
+            "script_depth": self.script_depth,
+            "config_status": match self.config_status {
+                ConfigStatus::NotFound => "not_found",
+                ConfigStatus::Loaded => "loaded",
+                ConfigStatus::Invalid => "invalid",
+                ConfigStatus::ReadError => "read_error",
+            },
+        });
+        let mut command = Command::new(
+            env::current_exe().map_err(|error| format!("current executable: {error}"))?,
+        );
+        command
+            .arg("--internal-pipeline")
+            .arg("--")
+            .arg(script)
+            .args(args)
+            .current_dir(&self.cwd)
+            .env("RASH_INTERNAL_PIPELINE_DIR", config_directory)
+            .env("RASH_INTERNAL_PIPELINE_STATE", state.to_string());
+        Ok(command)
     }
 
     pub fn execute_line(&mut self, command: &str) -> i32 {
@@ -149,8 +284,20 @@ impl Shell {
         if command.is_empty() {
             return 0;
         }
-        let expanded = match expand_history(command, &self.history) {
+        let history_command = if command.starts_with('!') {
+            match split_command_chain(command) {
+                Ok(commands) => commands[0].1,
+                Err(error) => {
+                    eprintln!("rash: {error}");
+                    return 1;
+                }
+            }
+        } else {
+            command
+        };
+        let expanded = match expand_history(history_command, &self.history) {
             Ok(Some(expanded)) => {
+                let expanded = format!("{expanded}{}", &command[history_command.len()..]);
                 println!("{expanded}");
                 expanded
             }
@@ -168,7 +315,11 @@ impl Shell {
         {
             status = 130;
         }
-        let words: Vec<_> = expanded.split_whitespace().collect();
+        let recording_command = match split_command_chain(&expanded) {
+            Ok(commands) if commands.len() == 1 => commands[0].1,
+            _ => &expanded,
+        };
+        let words: Vec<_> = recording_command.split_whitespace().collect();
         let skip_recording = words.len() == 2
             && words[0].eq_ignore_ascii_case("history")
             && ["clear", "off", "disable"]
@@ -424,6 +575,30 @@ impl Shell {
     }
 
     fn execute_shell_inner(&mut self, command: &str) -> i32 {
+        let commands = match split_command_chain(command) {
+            Ok(commands) => commands,
+            Err(error) => {
+                eprintln!("rash: {error}");
+                return 1;
+            }
+        };
+        let mut status = 0;
+        for (index, (condition, command)) in commands.into_iter().enumerate() {
+            if index != 0 && self.interrupted() {
+                return 130;
+            }
+            if match condition {
+                ChainCondition::Always => true,
+                ChainCondition::Success => status == 0,
+                ChainCondition::Failure => status != 0,
+            } {
+                status = self.execute_single_command(command);
+            }
+        }
+        status
+    }
+
+    fn execute_single_command(&mut self, command: &str) -> i32 {
         match parse_pipeline_command(command) {
             Ok(Some(stages)) => return self.execute_pipeline(stages, None),
             Ok(None) => {}
@@ -597,6 +772,7 @@ impl Shell {
             External(String, Box<Command>),
         }
 
+        let is_pipeline = stages.len() > 1;
         let mut commands = Vec::with_capacity(stages.len());
         for PipelineStage { source, redirects } in stages {
             let tokens = match tokenize_command(&source) {
@@ -622,6 +798,32 @@ impl Shell {
                     return 1;
                 }
             };
+            if is_pipeline
+                && (name == "run"
+                    || Path::new(&tokens[0])
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lua")))
+            {
+                let (script, args) = if name == "run" {
+                    let Some(script) = tokens.get(1) else {
+                        eprintln!("rash: run: expected a Lua script path");
+                        return 1;
+                    };
+                    (script.as_str(), &tokens[2..])
+                } else {
+                    (tokens[0].as_str(), &tokens[1..])
+                };
+                match self.pipeline_lua_command(script, args) {
+                    Ok(command) => {
+                        commands.push((Stage::External(name, Box::new(command)), redirects))
+                    }
+                    Err(error) => {
+                        eprintln!("rash: {error}");
+                        return 1;
+                    }
+                }
+                continue;
+            }
             if is_output_builtin(&name) && !applet {
                 if (matches!(name.as_str(), "alias" | "set") && tokens.len() != 1)
                     || (name == "history"
@@ -654,16 +856,28 @@ impl Shell {
             commands.push((Stage::External(name, Box::new(command)), redirects));
         }
 
-        let mut input: Option<Stdio> = None;
-        let mut children: Vec<Child> = Vec::new();
-        let mut writers = Vec::new();
-        let mut last_status = 0;
         let count = commands.len();
+        let mut readers = Vec::with_capacity(count.saturating_sub(1));
+        let mut pipe_writers = Vec::with_capacity(count.saturating_sub(1));
+        for _ in 1..count {
+            match io::pipe() {
+                Ok((reader, writer)) => {
+                    readers.push(Some(reader));
+                    pipe_writers.push(Some(writer));
+                }
+                Err(error) => {
+                    eprintln!("rash: cannot create pipe: {error}");
+                    return 1;
+                }
+            }
+        }
+        let mut children: Vec<Child> = Vec::new();
+        let mut builtins = Vec::new();
+        let mut last_status = 0;
         let final_external = matches!(commands.last(), Some((Stage::External(..), _)));
         let mut output = output;
         for (index, (stage, redirects)) in commands.into_iter().enumerate() {
             if self.interrupted() {
-                drop(input.take());
                 terminate_pipeline(&mut children);
                 return 130;
             }
@@ -681,78 +895,40 @@ impl Shell {
                     Ok(file) => redirected_output = Some(file),
                     Err(error) => {
                         eprintln!("rash: {}: {error}", path.display());
-                        drop(input.take());
                         terminate_pipeline(&mut children);
                         return 1;
                     }
                 }
             }
+            let input = if index == 0 {
+                None
+            } else {
+                readers[index - 1].take()
+            };
+            let destination = if let Some(file) = redirected_output {
+                if !last {
+                    drop(pipe_writers[index].take());
+                }
+                PipelineOutput::File(file)
+            } else if !last {
+                PipelineOutput::Pipe(pipe_writers[index].take().expect("pipeline writer"))
+            } else if let Some(file) = output.take() {
+                PipelineOutput::File(file)
+            } else {
+                PipelineOutput::Stdout
+            };
             match stage {
                 Stage::Builtin(tokens) => {
-                    drop(input.take());
-                    let (status, data) = self.pipeline_builtin(&tokens);
-                    last_status = status;
-                    if last || redirected_output.is_some() {
-                        let result = if let Some(file) = redirected_output.as_mut() {
-                            file.write_all(&data)
-                        } else if let Some(file) = output.as_mut() {
-                            file.write_all(&data)
-                        } else {
-                            let mut stdout = io::stdout().lock();
-                            stdout.write_all(&data).and_then(|()| stdout.flush())
-                        };
-                        if let Err(error) = result {
-                            eprintln!("rash: pipeline output: {error}");
-                            last_status = 1;
-                        }
-                    }
-                    if !last {
-                        match io::pipe() {
-                            Ok((reader, mut writer)) => {
-                                input = Some(Stdio::from(reader));
-                                if redirected_output.is_none() {
-                                    writers.push(thread::spawn(move || writer.write_all(&data)));
-                                }
-                            }
-                            Err(error) => {
-                                eprintln!("rash: cannot create pipe: {error}");
-                                terminate_pipeline(&mut children);
-                                return 1;
-                            }
-                        }
-                    }
+                    drop(input);
+                    builtins.push((tokens, destination, last));
                 }
                 Stage::External(name, mut command) => {
-                    if let Some(stdin) = input.take() {
+                    if let Some(stdin) = input {
                         command.stdin(stdin);
                     }
-                    if let Some(file) = redirected_output {
-                        command.stdout(Stdio::from(file));
-                        if !last {
-                            match io::pipe() {
-                                Ok((reader, writer)) => {
-                                    drop(writer);
-                                    input = Some(Stdio::from(reader));
-                                }
-                                Err(error) => {
-                                    eprintln!("rash: cannot create pipe: {error}");
-                                    terminate_pipeline(&mut children);
-                                    return 1;
-                                }
-                            }
-                        }
-                    } else if !last {
-                        command.stdout(Stdio::piped());
-                    } else if let Some(file) = output.take() {
-                        command.stdout(Stdio::from(file));
-                    }
+                    command.stdout(destination.into_stdio());
                     match command.spawn() {
-                        Ok(mut child) => {
-                            if !last && input.is_none() {
-                                input = child.stdout.take().map(Stdio::from);
-                            }
-                            children.push(child);
-                        }
+                        Ok(child) => children.push(child),
                         Err(error) => {
                             eprintln!("rash: {name}: {error}");
                             drop(command);
@@ -763,21 +939,36 @@ impl Shell {
                 }
             }
         }
-        drop(input);
-        if self.interrupt.is_some() {
-            while writers.iter().any(|writer| !writer.is_finished()) && !self.interrupted() {
-                thread::sleep(Duration::from_millis(20));
-            }
+        drop(readers);
+        drop(pipe_writers);
+        for (tokens, mut destination, last) in builtins {
+            let interrupt = self.interrupt.clone();
+            let status = if let Some(interrupt) = interrupt {
+                thread::scope(|scope| {
+                    let worker = scope.spawn(|| self.pipeline_builtin(&tokens, &mut destination));
+                    while !worker.is_finished() && !interrupt.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    if interrupt.load(Ordering::SeqCst) {
+                        terminate_pipeline(&mut children);
+                    }
+                    match worker.join() {
+                        Ok(status) => status,
+                        Err(_) => {
+                            eprintln!("rash: pipeline built-in worker failed");
+                            1
+                        }
+                    }
+                })
+            } else {
+                self.pipeline_builtin(&tokens, &mut destination)
+            };
             if self.interrupted() {
                 terminate_pipeline(&mut children);
+                return 130;
             }
-        }
-        for writer in writers {
-            match writer.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe => {}
-                Ok(Err(error)) => eprintln!("rash: pipeline output: {error}"),
-                Err(_) => eprintln!("rash: pipeline output worker failed"),
+            if last {
+                last_status = status;
             }
         }
         if self.interrupted() {
@@ -803,16 +994,22 @@ impl Shell {
         last_status
     }
 
-    fn pipeline_builtin(&mut self, tokens: &[String]) -> (i32, Vec<u8>) {
-        let mut output = Vec::new();
+    fn pipeline_builtin(&mut self, tokens: &[String], output: &mut dyn Write) -> i32 {
+        let mut writer = PipelineWriter {
+            output,
+            interrupt: self.interrupt.clone(),
+            broken_pipe: false,
+        };
         let result = self
-            .execute_output_builtin(tokens, &mut output)
+            .execute_output_builtin(tokens, &mut writer)
             .unwrap_or_else(|| Err("command is not supported in a pipeline".into()));
         match result {
-            Ok(()) => (0, output),
+            Ok(()) => 0,
             Err(error) => {
-                eprintln!("rash: {}: {error}", tokens[0]);
-                (1, output)
+                if !writer.broken_pipe && !self.interrupted() {
+                    eprintln!("rash: {}: {error}", tokens[0]);
+                }
+                1
             }
         }
     }
@@ -1305,6 +1502,85 @@ fn config_dir() -> Result<PathBuf, String> {
             })
             .join("rash")
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainCondition {
+    Always,
+    Success,
+    Failure,
+}
+
+fn split_command_chain(command: &str) -> Result<Vec<(ChainCondition, &str)>, &'static str> {
+    let mut commands = Vec::new();
+    let mut condition = ChainCondition::Always;
+    let mut start = 0;
+    let mut end = command.len();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut word_start = true;
+    let mut last_separator = None;
+    let mut chars = command.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if escaped {
+            escaped = false;
+            word_start = false;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => escaped = true,
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                word_start = false;
+            }
+            (None, '#') if word_start => {
+                end = index;
+                break;
+            }
+            (None, ';') | (None, '&' | '|')
+                if ch == ';' || chars.peek().is_some_and(|(_, next)| *next == ch) =>
+            {
+                let part = command[start..index].trim();
+                if part.is_empty() {
+                    return Err("empty command in chain");
+                }
+                split_pipeline(part)?;
+                commands.push((condition, part));
+                condition = match ch {
+                    '&' => ChainCondition::Success,
+                    '|' => ChainCondition::Failure,
+                    _ => ChainCondition::Always,
+                };
+                last_separator = Some(ch);
+                if ch != ';' {
+                    chars.next();
+                }
+                start = index + if ch == ';' { 1 } else { 2 };
+                word_start = true;
+            }
+            (None, '|') => word_start = true,
+            (None, ch) => word_start = ch.is_whitespace(),
+            _ => {}
+        }
+    }
+    if commands.is_empty() {
+        return Ok(vec![(ChainCondition::Always, command)]);
+    }
+    if quote.is_some() || escaped {
+        return Err("unmatched quote or escape");
+    }
+    let part = command[start..end].trim();
+    if part.is_empty() {
+        if last_separator != Some(';') {
+            return Err("empty command in chain");
+        }
+    } else {
+        split_pipeline(part)?;
+        commands.push((condition, part));
+    }
+    Ok(commands)
 }
 
 fn split_pipeline(command: &str) -> Result<Option<Vec<&str>>, &'static str> {
@@ -1842,6 +2118,21 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_chain_does_not_run_later_commands() {
+        let directory = TestDirectory::new();
+        let mut shell = test_shell(&directory);
+        shell.interrupt = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            true,
+        )));
+        assert_eq!(
+            shell.execute_shell_inner("alias first=pwd; alias second=pwd"),
+            130
+        );
+        assert_eq!(shell.aliases.get("first").map(String::as_str), Some("pwd"));
+        assert!(!shell.aliases.contains_key("second"));
+    }
+
+    #[test]
     fn invalid_configured_aliases_report_errors() {
         let directory = TestDirectory::new();
         let mut shell = test_shell(&directory);
@@ -2260,8 +2551,11 @@ mod tests {
     fn output_builtins_handle_arguments_redirection_and_pipelines() {
         let directory = TestDirectory::new();
         let mut shell = test_shell(&directory);
-        let (status, output) =
-            shell.pipeline_builtin(&["println".into(), "hello ".into(), "world".into()]);
+        let mut output = Vec::new();
+        let status = shell.pipeline_builtin(
+            &["println".into(), "hello ".into(), "world".into()],
+            &mut output,
+        );
         assert_eq!(status, 0);
         assert_eq!(output, b"hello world\n");
         assert_eq!(shell.execute_line("print 'hello ' world > output.txt"), 0);
@@ -2278,6 +2572,78 @@ mod tests {
             std::fs::read(directory.0.join("pipeline.txt")).unwrap(),
             b"result\n"
         );
+    }
+
+    #[test]
+    fn pipeline_builtin_stops_when_its_destination_fails() {
+        struct FailingWriter(usize);
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Err(std::io::Error::other("destination failed"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let directory = TestDirectory::new();
+        let mut shell = test_shell(&directory);
+        let mut writer = FailingWriter(0);
+        assert_eq!(
+            shell.pipeline_builtin(
+                &["print".into(), "first".into(), "second".into()],
+                &mut writer
+            ),
+            1
+        );
+        assert_eq!(writer.0, 1);
+    }
+
+    #[test]
+    fn pipeline_slow_consumer_helper() {
+        if std::env::args().any(|arg| arg == "shell::tests::pipeline_slow_consumer_helper") {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn interrupted_streaming_builtin_stops_a_blocked_pipeline() {
+        let directory = TestDirectory::new();
+        let mut shell = test_shell(&directory);
+        let mut db = rusqlite::Connection::open(shell.history.path()).unwrap();
+        db.execute_batch(
+            "CREATE TABLE commands (id INTEGER PRIMARY KEY, command TEXT NOT NULL, \
+             timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, cwd TEXT NOT NULL, status INTEGER);",
+        )
+        .unwrap();
+        let transaction = db.transaction().unwrap();
+        for index in 0..1000 {
+            transaction
+                .execute(
+                    "INSERT INTO commands (command, cwd, status) VALUES (?1, 'cwd', 0)",
+                    [format!("{index}-{}", "x".repeat(1024))],
+                )
+                .unwrap();
+        }
+        transaction.commit().unwrap();
+        drop(db);
+
+        let interrupt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        shell.interrupt = Some(interrupt.clone());
+        let signal = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            interrupt.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let executable = std::env::current_exe().unwrap();
+        let executable = shlex::try_quote(executable.to_str().unwrap()).unwrap();
+        let command =
+            format!("history | {executable} --exact shell::tests::pipeline_slow_consumer_helper");
+        let start = std::time::Instant::now();
+        assert_eq!(shell.execute_shell_inner(&command), 130);
+        signal.join().unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
@@ -2532,10 +2898,14 @@ mod tests {
     #[cfg(any(unix, windows))]
     impl TestPty {
         fn new(directory: &TestDirectory) -> Self {
+            Self::with_size(directory, portable_pty::PtySize::default())
+        }
+
+        fn with_size(directory: &TestDirectory, size: portable_pty::PtySize) -> Self {
             use std::io::Read;
 
             let pair = portable_pty::native_pty_system()
-                .openpty(portable_pty::PtySize::default())
+                .openpty(size)
                 .expect("open test pseudo-terminal");
             let mut reader = pair.master.try_clone_reader().unwrap();
             let writer = pair.master.take_writer().unwrap();
@@ -2688,6 +3058,56 @@ mod tests {
         assert!(!terminal.transcript.contains("RASH_PTY_CANCELED_EXECUTED"));
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn game_of_life_uses_terminal_dimensions() {
+        let directory = TestDirectory::new();
+        let mut terminal = TestPty::with_size(
+            &directory,
+            portable_pty::PtySize {
+                rows: 40,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            },
+        );
+        terminal.expect("RASH-PTY>");
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("game_of_life.lua");
+        let pattern = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("life_files")
+            .join("20cQuadratic.rle");
+        let script = shlex::try_quote(script.to_str().unwrap()).unwrap();
+        let pattern = shlex::try_quote(pattern.to_str().unwrap()).unwrap();
+        for (arguments, total) in [
+            ("-g 0 -p 0".to_string(), 4440),
+            ("-g 0 -p 0 -w 30".to_string(), 1110),
+            ("-g 0 -p 0 -H 7".to_string(), 840),
+            (format!("{pattern} -g 0"), 4320),
+        ] {
+            terminal.send(format!("run {script} {arguments}\r").as_bytes());
+            terminal.expect(&format!("Total cells: {total}"));
+            terminal.expect("RASH-PTY>");
+        }
+        terminal
+            ._master
+            .resize(portable_pty::PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        terminal.send(format!("run {script} {pattern} -g 0\r").as_bytes());
+        terminal.expect("Total cells: 3201");
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"\x04");
+        terminal.expect("test result: ok.");
+        terminal.expect_success();
+    }
+
     #[test]
     fn history_records_displays_searches_and_replays() {
         let directory = TestDirectory::new();
@@ -2780,6 +3200,87 @@ mod tests {
         assert!(history_output(&mut shell, &[]).contains("third"));
         assert_eq!(shell.execute_line("history clear"), 0);
         assert!(history_output(&mut shell, &[]).is_empty());
+        shell.history.add("retained until clear", "cwd", 0).unwrap();
+        assert_eq!(shell.execute_line("history clear;"), 0);
+        assert!(history_output(&mut shell, &[]).is_empty());
+    }
+
+    #[test]
+    fn history_keeps_latest_exact_duplicates_with_their_metadata() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("history.sqlite3");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE commands (id INTEGER PRIMARY KEY, command TEXT NOT NULL COLLATE NOCASE, \
+             timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, cwd TEXT NOT NULL, status INTEGER);",
+        )
+        .unwrap();
+        for (command, cwd, status) in [
+            ("old", "first", 1),
+            ("repeat\n雪", "before", 2),
+            ("old", "latest", 3),
+            ("Repeat\n雪", "case", 4),
+            ("repeat\n雪 ", "space", 5),
+        ] {
+            db.execute(
+                "INSERT INTO commands (command, cwd, status) VALUES (?1, ?2, ?3)",
+                rusqlite::params![command, cwd, status],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        let history = History::new(&path);
+        history.add("repeat\n雪", "new", 6).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let mut statement = db
+            .prepare("SELECT command, cwd, status FROM commands ORDER BY id")
+            .unwrap();
+        let entries = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i32>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            entries,
+            [
+                ("old".into(), "latest".into(), 3),
+                ("Repeat\n雪".into(), "case".into(), 4),
+                ("repeat\n雪 ".into(), "space".into(), 5),
+                ("repeat\n雪".into(), "new".into(), 6),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_history_insert_does_not_remove_existing_duplicates() {
+        let directory = TestDirectory::new();
+        let path = directory.0.join("history.sqlite3");
+        let history = History::new(&path);
+        history.add("first", "cwd", 0).unwrap();
+        history.add("second", "cwd", 0).unwrap();
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_first BEFORE INSERT ON commands \
+             WHEN NEW.command = 'first' BEGIN SELECT RAISE(FAIL, 'rejected'); END;",
+        )
+        .unwrap();
+        drop(db);
+
+        assert!(history.add("first", "cwd", 0).is_err());
+        let commands = history
+            .search("", SearchMode::Substring, 10)
+            .unwrap()
+            .into_iter()
+            .map(|(_, command)| command)
+            .collect::<Vec<_>>();
+        assert_eq!(commands, ["second", "first"]);
     }
 
     #[test]

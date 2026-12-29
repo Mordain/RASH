@@ -75,7 +75,19 @@ counts, not executable file size or total allocated virtual memory, and can
 change while being measured. Other platforms report that the measurement is
 unavailable.
 
-Text operators: `|`, `>`, and `>>`. Input and standard-error redirection are
-not yet supported. A single external command may be backgrounded with `&`;
-background jobs with output redirection are not supported.
+Text operators: `|`, `>`, and `>>`. Commands and pipelines may be chained with
+`;` (always run the next command), `&&` (run it after success), and `||` (run
+it after failure). Pipelines bind more tightly than these operators; `&&` and
+`||` have equal precedence and associate left to right. A trailing `;` is
+allowed. Quoted or escaped operators are literal, and the chain returns the
+status of the last command executed. An interrupt stops the remaining chain.
+An interactive chain is recorded as one history entry, subject to history controls.
+Lua scripts can be pipeline stages as `file.lua` or `run file.lua`. Each Lua
+stage runs in a separate RASH process with inherited environment, working
+directory, and aliases; its shell-state changes do not affect the parent.
+Output built-ins stream their output into pipelines.
+
+Input and standard-error redirection are not yet supported. A single external
+command may be backgrounded with `&`; background jobs with output redirection
+are not supported.
 

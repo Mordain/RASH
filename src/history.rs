@@ -86,19 +86,11 @@ impl History {
             |row| row.get(0),
         )?;
         let tx = db.transaction()?;
-        let last: Option<String> = tx
-            .query_row(
-                "SELECT command FROM commands ORDER BY id DESC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if last.as_deref() == Some(command) {
-            tx.execute(
-                "DELETE FROM commands WHERE id = (SELECT MAX(id) FROM commands)",
-                [],
-            )?;
-        }
+        tx.execute(
+            "DELETE FROM commands WHERE command = ?1 COLLATE BINARY OR id NOT IN \
+             (SELECT MAX(id) FROM commands GROUP BY command COLLATE BINARY)",
+            [command],
+        )?;
         if has_session_id {
             tx.execute(
                 "INSERT INTO commands(command, cwd, status, session_id) VALUES(?1, ?2, ?3, ?4)",

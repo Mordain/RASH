@@ -21,7 +21,9 @@ other process and scripting details.
 
 - `rash.run(command)`: run a RASH shell command in the current shell and return
   its exit status. Shell built-ins, pipelines, and aliases are available; shell
-  state changes persist. The command uses RASH's normal string parsing.
+  state changes persist. When the script itself is a pipeline stage, it runs in
+  a separate RASH process, so those changes remain in that process. The command
+  uses RASH's normal string parsing.
 - `rash.exec(program, arguments)`: synchronously run an external program with
   an array of string arguments, without a system shell. Standard input, output,
   and error are inherited; output is not captured. Returns the process status
@@ -39,6 +41,9 @@ other process and scripting details.
   `rash.random(minimum, maximum)`, `rash.seed_random(seed)`, and
   `rash.enable_ansi()` provide timing, random, and terminal helpers. Integer
   random bounds are inclusive.
+- `rash.terminal_size()` returns the output terminal's width and height in
+  character cells, or two `nil` values when its dimensions are unavailable.
+  Terminal query errors are reported as Lua errors.
 - `rash.parse_options(arguments, specifications)` parses an argument array.
   Each specification is `{name, short, long, kind, default}`; `kind` is `int`,
   `str`, or `flag`. Use `false` as an absent default where needed; array tables

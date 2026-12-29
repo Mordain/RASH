@@ -290,6 +290,16 @@ pub fn execute(
         let rash = lua.create_table()?;
         rash.set("null", lua.null())?;
         rash.set(
+            "terminal_size",
+            lua.create_function(|_, ()| {
+                let size = crate::services::terminal_size().map_err(Error::external)?;
+                Ok(match size {
+                    Some((width, height)) => (Some(width), Some(height)),
+                    None => (None, None),
+                })
+            })?,
+        )?;
+        rash.set(
             "run",
             scope.create_function_mut(|_, command: String| Ok(shell_command(&command)))?,
         )?;
