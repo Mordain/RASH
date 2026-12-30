@@ -5,6 +5,7 @@ mod lua;
 mod process_status;
 mod services;
 mod shell;
+mod terminal_input;
 
 use clap::Parser;
 use std::ffi::OsString;

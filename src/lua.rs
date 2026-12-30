@@ -8,6 +8,7 @@ use num_integer::Integer;
 use num_traits::{ToPrimitive, Zero};
 use std::cell::{Cell, RefCell};
 use std::fmt;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 use std::rc::Rc;
@@ -201,6 +202,30 @@ fn json_to_lua(lua: &Lua, value: serde_json::Value) -> mlua::Result<Value> {
     }
 }
 
+fn read_dir(lua: &Lua, directory: String) -> mlua::Result<(String, mlua::Table)> {
+    let fail = |error: io::Error| Error::RuntimeError(format!("cannot read {directory}: {error}"));
+    let path = std::path::absolute(&directory).map_err(fail)?;
+    let entries = lua.create_table()?;
+    for entry in std::fs::read_dir(&path).map_err(fail)? {
+        let entry = entry.map_err(fail)?;
+        let link = entry.file_type().map_err(fail)?.is_symlink();
+        // Entries that cannot be inspected (locked or broken links) stay listed.
+        let metadata = if link {
+            std::fs::metadata(entry.path())
+        } else {
+            entry.metadata()
+        }
+        .ok();
+        let item = lua.create_table()?;
+        item.set("name", entry.file_name().to_string_lossy().as_ref())?;
+        item.set("dir", metadata.as_ref().is_some_and(|data| data.is_dir()))?;
+        item.set("link", link)?;
+        item.set("size", metadata.map_or(0, |data| data.len()))?;
+        entries.push(item)?;
+    }
+    Ok((path.to_string_lossy().into_owned(), entries))
+}
+
 fn source_text(source: &str) -> &str {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     if source.starts_with("#!") {
@@ -299,6 +324,23 @@ pub fn execute(
                 })
             })?,
         )?;
+        rash.set(
+            "read_key",
+            lua.create_function(|_, ()| {
+                crate::terminal_input::read_key().map_err(Error::external)
+            })?,
+        )?;
+        rash.set(
+            "write",
+            lua.create_function(|_, text: String| {
+                let mut stdout = io::stdout().lock();
+                stdout
+                    .write_all(text.as_bytes())
+                    .and_then(|()| stdout.flush())
+                    .map_err(Error::external)
+            })?,
+        )?;
+        rash.set("read_dir", lua.create_function(read_dir)?)?;
         rash.set(
             "run",
             scope.create_function_mut(|_, command: String| Ok(shell_command(&command)))?,

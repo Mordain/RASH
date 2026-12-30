@@ -9,9 +9,9 @@ The MSVC toolchain requires Microsoft's C++ build tools.
 
 You have two options.
 
-Option 1: Install Microsoft C++ Build Tools (fuck no, it's huge, ugly and a pain in ass to configure)
+Option 1: Install Microsoft C++ Build Tools
 
-Option 2: Use the GNU toolchain instead (slightly larger code produced, it just works)
+Option 2: Use the GNU toolchain instead
 
 Rust supports a GNU Windows toolchain that uses the MinGW toolchain rather than Microsoft's MSVC linker.
 
@@ -32,5 +32,6 @@ This selects GNU for this build without changing your default Rust toolchain.
 
 
 :start
+rustup toolchain install stable-gnu
 cargo build --release
 

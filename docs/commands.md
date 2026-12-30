@@ -1,12 +1,18 @@
 # Command reference
 
-Commands are split into tokens using `shlex`-compatible quoting. Built-ins
-require an `@` prefix in both direct commands and pipelines. An unknown
-prefixed name is an error; use an explicit path such as `./@tool` to invoke an
-external file beginning with `@`. Unprefixed names resolve to BusyBox applets, aliases,
-or external commands; BusyBox applets take precedence over matching aliases.
-Aliases may expand to prefixed built-ins. Existing shell commands, aliases,
-startup scripts and saved history using unprefixed built-ins must be updated.
+Commands are split into tokens using `shlex`-compatible quoting. Resolution
+expands an alias first, then checks prefixed built-ins, Lua scripts, BusyBox
+applets, and external commands, in that order. Aliases expand once and may
+override any command name, including a prefixed built-in. Built-ins require an
+`@` prefix in both direct commands and pipelines. An unknown prefixed name is
+an error; use an explicit path such as `./@tool` to invoke an external file
+beginning with `@`. Existing shell commands, aliases, startup scripts and saved
+history using unprefixed built-ins must be updated.
+
+Lua scripts can be entered with or without `.lua`. For a bare command name,
+RASH searches the current directory first, then directories on `PATH`, before
+trying BusyBox or external commands. Explicit paths search only the specified
+directory. A Lua script that starts and fails is not retried as another command.
 External programs are searched for on `PATH` and inherit the environment. If
 starting a command fails because it was not found on Windows, RASH searches the
 current directory and `PATH` with `.bat`, `.cmd`, `.com`, then `.exe` appended,
@@ -16,9 +22,8 @@ Existing commands take precedence; a command that starts and exits unsuccessfull
 is not retried. Windows batch files run through the system command interpreter;
 other programs run directly without an implicit system shell.
 
-When BusyBox is available, RASH prefers its installed applets for matching
-unprefixed commands, including `pwd` and `env`. Prefixed built-ins such as
-`@print` and `@cd` always select RASH built-ins.
+When BusyBox is available, its installed applets take precedence over matching
+external programs, unless an alias or Lua script matches first.
 Applet availability is read from `busybox --list`; missing applets continue to
 use the normal RASH or external-command behavior. Set `[shell].busybox` in
 `config.toml` to a binary path to select a different executable, or `false` to
@@ -41,7 +46,7 @@ pattern matches nothing, it is passed through unchanged.
 | `@ENV` | List environment variables. |
 | `@CONFIG [SETTING]` | Show config paths, authors, and active shell/runtime settings; optionally select one setting. |
 | `@STATUS` | Show process and application details, Lua runtime information, and sampled resident code/data memory. |
-| `@RUN FILE.lua [ARGS...]` | Execute a Lua script and pass optional arguments in `arg`. |
+| `@RUN FILE[.lua] [ARGS...]` | Execute a Lua script and pass optional arguments in `arg`. `.lua` is added when no file has the exact name. |
 | `@HISTORY [search|prefix|fuzzy QUERY]` | Display/search stored commands with numeric event IDs. |
 | `@HISTORY off/on/clear/import/export` | Control or transfer history. |
 | `!ID`, `!!`, `!PREFIX` | Replay a numbered entry, the latest entry, or the latest command starting with a prefix. |
@@ -102,7 +107,7 @@ it after failure). Pipelines bind more tightly than these operators; `&&` and
 allowed. Quoted or escaped operators are literal, and the chain returns the
 status of the last command executed. An interrupt stops the remaining chain.
 An interactive chain is recorded as one history entry, subject to history controls.
-Lua scripts can be pipeline stages as `file.lua` or `@run file.lua`. Each Lua
+Lua scripts can be pipeline stages as `file`, `file.lua` or `@run file.lua`. Each Lua
 stage runs in a separate RASH process with inherited environment, working
 directory, and aliases; its shell-state changes do not affect the parent.
 Output built-ins stream their output into pipelines.

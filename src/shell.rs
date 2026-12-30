@@ -148,17 +148,12 @@ impl Write for PipelineWriter<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CommandContext {
-    Direct,
-    Pipeline,
-}
-
 struct ResolvedCommand {
     tokens: Vec<String>,
     name: String,
     applet: bool,
     direct_builtin: bool,
+    script: Option<PathBuf>,
 }
 
 fn interactive_interrupt() -> Result<Arc<AtomicBool>, String> {
@@ -256,7 +251,7 @@ impl Shell {
         Ok(shell)
     }
 
-    fn pipeline_lua_command(&self, script: &str, args: &[String]) -> Result<Command, String> {
+    fn pipeline_lua_command(&self, script: &Path, args: &[String]) -> Result<Command, String> {
         let config_directory = self
             .config_path
             .parent()
@@ -625,24 +620,7 @@ impl Shell {
                 return 1;
             }
         };
-        let script = Path::new(&tokens[0]);
-        let script = if script.is_absolute() {
-            script.to_path_buf()
-        } else {
-            self.cwd.join(script)
-        };
-        if !tokens[0].starts_with('@')
-            && (script
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("bas"))
-                || (script
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lua"))
-                    && script.is_file()))
-        {
-            return self.execute_script(&script, &tokens[1..]);
-        }
-        let resolved = match self.resolve_command(tokens, CommandContext::Direct) {
+        let resolved = match self.resolve_command(tokens) {
             Ok(resolved) => resolved,
             Err(error) => {
                 eprintln!("rash: {error}");
@@ -654,7 +632,11 @@ impl Shell {
             name,
             applet,
             direct_builtin,
+            script,
         } = resolved;
+        if let Some(script) = script {
+            return self.execute_script(&script, &tokens[1..]);
+        }
         if !direct_builtin {
             let script = Path::new(&tokens[0]);
             if script
@@ -713,11 +695,7 @@ impl Shell {
                 }
                 "run" => {
                     if let Some(script) = tokens.get(1) {
-                        let path = if Path::new(script).is_absolute() {
-                            PathBuf::from(script)
-                        } else {
-                            self.cwd.join(script)
-                        };
+                        let path = self.run_script_path(script);
                         self.execute_script(&path, &tokens[2..])
                     } else {
                         eprintln!("rash: @run: expected a Lua script path");
@@ -737,28 +715,12 @@ impl Shell {
         }
     }
 
-    fn resolve_command(
-        &mut self,
-        mut tokens: Vec<String>,
-        context: CommandContext,
-    ) -> Result<ResolvedCommand, String> {
+    fn resolve_command(&mut self, mut tokens: Vec<String>) -> Result<ResolvedCommand, String> {
+        let alias_name = tokens[0].to_lowercase();
+        if let Some(expanded) = self.expand_alias(&tokens, &alias_name)? {
+            tokens = expanded;
+        }
         let mut name = tokens[0].to_ascii_lowercase();
-        if context == CommandContext::Pipeline {
-            self.discover_busybox();
-        }
-        let mut applet = !name.starts_with('@') && self.is_busybox_applet(&name);
-        if !applet && !name.starts_with('@') {
-            let alias_name = if context == CommandContext::Direct {
-                tokens[0].to_lowercase()
-            } else {
-                name.clone()
-            };
-            if let Some(expanded) = self.expand_alias(&tokens, &alias_name)? {
-                tokens = expanded;
-                name = tokens[0].to_ascii_lowercase();
-                applet = !name.starts_with('@') && self.is_busybox_applet(&name);
-            }
-        }
         let direct_builtin = if let Some(builtin) = name.strip_prefix('@') {
             if !is_shell_internal(builtin) && !is_output_builtin(builtin) {
                 return Err(format!("unknown built-in: {}", tokens[0]));
@@ -769,12 +731,75 @@ impl Shell {
         } else {
             false
         };
+        let script = if direct_builtin {
+            None
+        } else {
+            self.find_lua_script(&tokens[0])?
+        };
+        let applet = !direct_builtin && script.is_none() && self.is_busybox_applet(&name);
         Ok(ResolvedCommand {
             tokens,
             name,
             applet,
             direct_builtin,
+            script,
         })
+    }
+
+    // `@run` accepts a script name with its `.lua` extension left off.
+    fn run_script_path(&self, script: &str) -> PathBuf {
+        let path = self.cwd.join(script);
+        if !path.is_file() {
+            let mut with_extension = path.clone().into_os_string();
+            with_extension.push(".lua");
+            let with_extension = PathBuf::from(with_extension);
+            if with_extension.is_file() {
+                return with_extension;
+            }
+        }
+        path
+    }
+
+    fn find_lua_script(&self, command: &str) -> Result<Option<PathBuf>, String> {
+        let path = Path::new(command);
+        if command.is_empty() {
+            return Ok(None);
+        }
+        let candidate = match path.extension() {
+            Some(extension) if extension.eq_ignore_ascii_case("lua") => path.to_path_buf(),
+            Some(_) => return Ok(None),
+            None => {
+                let mut candidate = path.as_os_str().to_os_string();
+                candidate.push(".lua");
+                PathBuf::from(candidate)
+            }
+        };
+        let find = |path: PathBuf| match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => Ok(Some(path)),
+            Ok(_) => Ok(None),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(format!("cannot inspect {}: {error}", path.display())),
+        };
+        if let Some(script) = find(self.cwd.join(&candidate))? {
+            return Ok(Some(script));
+        }
+        if !path.is_absolute() && path.components().count() == 1 {
+            if let Some(paths) = env::var_os("PATH") {
+                for directory in env::split_paths(&paths) {
+                    if let Some(script) = find(self.cwd.join(directory).join(&candidate))? {
+                        return Ok(Some(script));
+                    }
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn is_busybox_applet(&mut self, name: &str) -> bool {
@@ -808,27 +833,28 @@ impl Shell {
                 name,
                 applet,
                 direct_builtin,
-            } = match self.resolve_command(tokens, CommandContext::Pipeline) {
+                script,
+            } = match self.resolve_command(tokens) {
                 Ok(resolved) => resolved,
                 Err(error) => {
                     eprintln!("rash: {error}");
                     return 1;
                 }
             };
-            if is_pipeline
-                && ((direct_builtin && name == "run")
-                    || Path::new(&tokens[0])
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lua")))
-            {
+            if is_pipeline && ((direct_builtin && name == "run") || script.is_some()) {
+                let run_path;
                 let (script, args) = if direct_builtin && name == "run" {
                     let Some(script) = tokens.get(1) else {
                         eprintln!("rash: @run: expected a Lua script path");
                         return 1;
                     };
-                    (script.as_str(), &tokens[2..])
+                    run_path = self.run_script_path(script);
+                    (run_path.as_path(), &tokens[2..])
                 } else {
-                    (tokens[0].as_str(), &tokens[1..])
+                    (
+                        script.as_deref().expect("resolved Lua script"),
+                        &tokens[1..],
+                    )
                 };
                 match self.pipeline_lua_command(script, args) {
                     Ok(command) => {
@@ -858,9 +884,10 @@ impl Shell {
                 continue;
             }
             if (direct_builtin && is_shell_internal(&name))
-                || Path::new(&tokens[0]).extension().is_some_and(|ext| {
-                    ext.eq_ignore_ascii_case("bas") || ext.eq_ignore_ascii_case("lua")
-                })
+                || script.is_some()
+                || Path::new(&tokens[0])
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("bas"))
             {
                 eprintln!("rash: {name}: command is not supported in a pipeline");
                 return 1;
@@ -2585,8 +2612,12 @@ mod tests {
         std::fs::write(&input, "hello world\r\nother\r\n").unwrap();
         let file = shlex::try_quote(input.to_str().unwrap()).unwrap();
         shell.aliases.insert("cat".into(), "'".into());
+        assert_eq!(shell.execute_line(&format!("cat {file}")), 1);
+        shell.aliases.remove("cat");
         assert_eq!(shell.execute_line(&format!("cat {file}")), 0);
         shell.aliases.insert("pwd".into(), "'".into());
+        assert_eq!(shell.execute_line("pwd"), 1);
+        shell.aliases.remove("pwd");
         assert_eq!(shell.execute_line("pwd"), 9);
         assert_eq!(shell.execute_line("pwd > pwd.txt"), 9);
         assert_eq!(shell.execute_line("@print internal"), 0);

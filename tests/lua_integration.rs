@@ -438,6 +438,246 @@ fn command_chains_work_with_pipelines_redirection_and_lua() {
     assert_eq!(success(&output), "lua");
 }
 
+#[cfg(any(unix, windows))]
+struct FileManager {
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    _master: Box<dyn portable_pty::MasterPty + Send>,
+    writer: std::sync::Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>,
+    transcript: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+#[cfg(any(unix, windows))]
+impl FileManager {
+    fn start(directory: &TestDirectory, arguments: &[&Path]) -> Self {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_rash"));
+        command.arg(example("mc.lua"));
+        for argument in arguments {
+            command.arg(argument);
+        }
+        command.env("RASH_CONFIG_DIR", &directory.0);
+        command.env("TERM", "xterm-256color");
+        let child = pair.slave.spawn_command(command).unwrap();
+        drop(pair.slave);
+        let transcript = Arc::new(Mutex::new(Vec::new()));
+        let (seen, replies) = (Arc::clone(&transcript), Arc::clone(&writer));
+        std::thread::spawn(move || {
+            let mut buffer = [0; 4096];
+            while let Ok(count @ 1..) = reader.read(&mut buffer) {
+                if buffer[..count].windows(4).any(|bytes| bytes == b"\x1b[6n") {
+                    replies.lock().unwrap().write_all(b"\x1b[1;1R").unwrap();
+                }
+                seen.lock().unwrap().extend_from_slice(&buffer[..count]);
+            }
+        });
+        Self {
+            child,
+            _master: pair.master,
+            writer,
+            transcript,
+        }
+    }
+
+    fn send(&self, keys: &str) {
+        use std::io::Write;
+        let mut writer = self.writer.lock().unwrap();
+        writer.write_all(keys.as_bytes()).unwrap();
+        writer.flush().unwrap();
+    }
+
+    fn output_from(&self, start: usize) -> String {
+        String::from_utf8_lossy(&self.transcript.lock().unwrap()[start..]).into_owned()
+    }
+
+    fn wait_for(&self, step: &str, condition: &dyn Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !condition() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{step}: {}",
+                self.output_from(0)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    // Sends keys and waits until every expected text is drawn afterwards.
+    fn expect(&self, keys: &str, expected: &[&str]) {
+        let start = self.transcript.lock().unwrap().len();
+        self.send(keys);
+        self.wait_for(&format!("waiting for {expected:?}"), &|| {
+            let output = self.output_from(start);
+            expected.iter().all(|text| output.contains(text))
+        });
+    }
+
+    fn quit(mut self) {
+        self.expect("q", &["\x1b[?1049l"]);
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+fn busybox_available() -> bool {
+    let available = Command::new("busybox").arg("true").status().is_ok();
+    if !available {
+        eprintln!("skipping file manager test: BusyBox is not on PATH");
+    }
+    available
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn file_manager_views_files_safely() {
+    if !busybox_available() {
+        return;
+    }
+    let directory = TestDirectory::new();
+    let files = directory.0.join("files");
+    std::fs::create_dir_all(files.join("0folder")).unwrap();
+    std::fs::write(files.join("0folder").join("inside.txt"), "").unwrap();
+    std::fs::write(files.join("1.txt"), "safe\x1b]0;PWNED\x07text\n").unwrap();
+    std::fs::write(files.join("member.txt"), "member").unwrap();
+    assert!(Command::new("busybox")
+        .current_dir(&files)
+        .args(["tar", "-czf", "2.tar.gz", "member.txt"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::remove_file(files.join("member.txt")).unwrap();
+    std::fs::write(files.join("3.bin"), [0, 1, 2, 3]).unwrap();
+    let wide: Vec<u8> = "\u{feff}wide-text"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    std::fs::write(files.join("4.txt"), wide).unwrap();
+
+    let manager = FileManager::start(&directory, &[&files]);
+    manager.expect("", &["Quit"]);
+    let (view, down) = ("\x1bOR", "\x1b[B");
+    manager.expect(&format!("{down}{view}"), &["inside.txt"]);
+    manager.expect("q", &["Quit"]);
+    manager.expect(&format!("{down}{view}"), &["safe.]0;PWNED.text"]);
+    manager.expect("x", &["00000000"]);
+    manager.expect("q", &["Quit"]);
+    manager.expect(&format!("{down}{view}"), &["listing]", "member.txt"]);
+    manager.expect("q", &["Quit"]);
+    manager.expect(&format!("{down}{view}"), &["00000000", "00 01 02 03"]);
+    manager.expect("q", &["Quit"]);
+    manager.expect(&format!("{down}{view}"), &["wide-text"]);
+    manager.expect("q", &["Quit"]);
+    assert!(!manager.output_from(0).contains("\x1b]0;PWNED"));
+    manager.quit();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn file_manager_edits_copies_moves_creates_and_deletes() {
+    if !busybox_available() {
+        return;
+    }
+    let directory = TestDirectory::new();
+    let [left, right, outside] = ["left", "right", "outside"].map(|name| directory.0.join(name));
+    for path in [&left, &right, &outside, &left.join("sub")] {
+        std::fs::create_dir(path).unwrap();
+    }
+    std::fs::write(left.join("sub").join("inner.txt"), "inner").unwrap();
+    std::fs::write(left.join("a1.txt"), "decoy").unwrap();
+    std::fs::write(left.join("a[1].txt"), "original").unwrap();
+    std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let status = Command::new("cmd")
+            .raw_arg(format!(
+                "/c mklink /J \"{}\" \"{}\" >nul",
+                left.join("zlink").display(),
+                outside.display()
+            ))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, left.join("zlink")).unwrap();
+
+    #[cfg(windows)]
+    let (editor, source) = (
+        directory.0.join("editor.cmd"),
+        "@echo off\r\n>\"%~1\" echo edited\r\n",
+    );
+    #[cfg(unix)]
+    let (editor, source) = (
+        directory.0.join("editor.sh"),
+        "#!/bin/sh\necho edited > \"$1\"\n",
+    );
+    std::fs::write(&editor, source).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let manager = FileManager::start(&directory, &[Path::new("--editor"), &editor, &left, &right]);
+    let send = |keys: &str| manager.send(keys);
+    let wait_for = |step: &str, condition: &dyn Fn() -> bool| manager.wait_for(step, condition);
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let (home, end, down) = ("\x1b[H", "\x1b[F", "\x1b[B");
+    let (edit, copy, move_key) = ("\x1bOS", "\x1b[15~", "\x1b[17~");
+    let (mkdir, delete) = ("\x1b[18~", "\x1b[19~");
+
+    manager.expect("", &["Quit"]);
+    // Left panel: "..", sub, zlink, a1.txt, a[1].txt
+    send(&format!("{down}{down}{delete}y"));
+    wait_for("delete link", &|| {
+        std::fs::symlink_metadata(left.join("zlink")).is_err()
+    });
+    assert_eq!(read(outside.join("keep.txt")), "keep");
+
+    send(&format!("{home}{down}{copy}y"));
+    wait_for("copy directory", &|| {
+        read(right.join("sub").join("inner.txt")) == "inner"
+    });
+    send(&format!("{end}{edit}"));
+    wait_for("edit", &|| {
+        read(left.join("a[1].txt")).trim_end() == "edited"
+    });
+    send(&format!("{copy}y"));
+    wait_for("copy file", &|| {
+        read(right.join("a[1].txt")).trim_end() == "edited"
+    });
+    assert!(!right.join("a1.txt").exists());
+
+    send(&format!("{mkdir}new dir\r"));
+    wait_for("mkdir", &|| left.join("new dir").is_dir());
+    send(&format!("{delete}y"));
+    wait_for("delete directory", &|| !left.join("new dir").exists());
+
+    send(&format!("\t{end}{delete}y"));
+    wait_for("delete file", &|| !right.join("a[1].txt").exists());
+    assert!(left.join("a[1].txt").exists());
+    send(&format!("\t{end}{move_key}y"));
+    wait_for("move", &|| {
+        !left.join("a[1].txt").exists() && read(right.join("a[1].txt")).trim_end() == "edited"
+    });
+    assert_eq!(read(left.join("a1.txt")), "decoy");
+
+    // BusyBox on Windows would treat the unrepresentable name as "zz?.txt".
+    std::fs::write(left.join("zz\u{65e5}.txt"), "unicode").unwrap();
+    std::fs::write(left.join("zzx.txt"), "bystander").unwrap();
+    send(&format!("g.\r{end}{delete}y"));
+
+    manager.quit();
+    assert_eq!(read(left.join("zzx.txt")), "bystander");
+    #[cfg(windows)]
+    assert_eq!(read(left.join("zz\u{65e5}.txt")), "unicode");
+}
+
 #[test]
 fn lua_scripts_can_produce_and_consume_pipeline_streams() {
     let directory = TestDirectory::new();
@@ -498,6 +738,136 @@ fn lua_scripts_can_produce_and_consume_pipeline_streams() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(7));
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn command_resolution_prefers_aliases_lua_busybox_then_path() {
+    let directory = TestDirectory::new();
+    let local = directory.0.join("local");
+    let path_dir = directory.0.join("path");
+    std::fs::create_dir(&local).unwrap();
+    std::fs::create_dir(&path_dir).unwrap();
+    #[cfg(windows)]
+    let (busybox, source) = (
+        directory.0.join("busybox.cmd"),
+        "@echo off\r\nif \"%1\"==\"--list\" echo priority_tool\r\nif \"%1\"==\"--list\" exit /b 0\r\nexit /b 17\r\n",
+    );
+    #[cfg(unix)]
+    let (busybox, source) = (
+        directory.0.join("busybox"),
+        "#!/bin/sh\nif [ \"$1\" = --list ]; then echo priority_tool; exit 0; fi\nexit 17\n",
+    );
+    std::fs::write(&busybox, source).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&busybox, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let config = directory.0.join("config.toml");
+    std::fs::write(
+        &config,
+        format!("[shell]\nbusybox = {:?}\n", busybox.to_string_lossy()),
+    )
+    .unwrap();
+    let executable = if cfg!(windows) {
+        "priority_tool.exe"
+    } else {
+        "priority_tool"
+    };
+    std::fs::copy(env!("CARGO_BIN_EXE_rash"), path_dir.join(executable)).unwrap();
+    let local_script = local.join("priority_tool.lua");
+    let path_script = path_dir.join("priority_tool.lua");
+    std::fs::write(&local_script, "print('local'); os.exit(7)").unwrap();
+    std::fs::write(&path_script, "print('path'); os.exit(8)").unwrap();
+    let nested = local.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::write(nested.join("args.lua"), "print(arg[1])").unwrap();
+    std::fs::create_dir(path_dir.join("path_only")).unwrap();
+    std::fs::write(
+        path_dir.join("path_only").join("args.lua"),
+        "print('wrong')",
+    )
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(path_dir.clone()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    let run = |command: &str| {
+        rash_command(&directory)
+            .current_dir(&local)
+            .env("PATH", &path)
+            .args(["-c", command])
+            .output()
+            .unwrap()
+    };
+    for command in [
+        "priority_tool",
+        "priority_tool.lua",
+        "@println input | priority_tool",
+    ] {
+        let output = run(command);
+        assert_eq!(output.status.code(), Some(7), "{command}");
+        assert_eq!(text(&output.stdout), "local\n", "{command}");
+    }
+    let output = run("@alias short=priority_tool; short");
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(text(&output.stdout), "local\n");
+    for command in [
+        "nested/args value",
+        "@println input | nested/args value",
+        "@run nested/args value",
+        "@println input | @run nested/args value",
+    ] {
+        assert_eq!(success(&run(command)), "value\n", "{command}");
+    }
+    for command in ["path_only/args", "@println input | path_only/args"] {
+        assert_eq!(run(command).status.code(), Some(127), "{command}");
+    }
+    for command in [
+        "@alias priority_tool=@println; priority_tool alias-wins",
+        "@alias priority_tool.lua=@println; priority_tool.lua alias-wins",
+        "@alias priority_tool=@println; @println input | priority_tool alias-wins",
+        "@alias @pwd=@println; @pwd alias-wins",
+    ] {
+        assert_eq!(success(&run(command)), "alias-wins\n", "{command}");
+    }
+    std::fs::remove_file(local_script).unwrap();
+    for command in [
+        "priority_tool",
+        "priority_tool.lua",
+        "@println input | priority_tool",
+    ] {
+        let output = run(command);
+        assert_eq!(output.status.code(), Some(8), "{command}");
+        assert_eq!(text(&output.stdout), "path\n", "{command}");
+    }
+    std::fs::remove_file(path_script).unwrap();
+    for command in ["priority_tool", "@println input | priority_tool"] {
+        assert_eq!(run(command).status.code(), Some(17), "{command}");
+    }
+    std::fs::write(&config, "[shell]\nbusybox = false\n").unwrap();
+    assert!(success(&run("priority_tool --version")).starts_with("rash "));
+    for command in [
+        "nonexistent_priority.lua",
+        "@println input | nonexistent_priority.lua",
+    ] {
+        assert_eq!(run(command).status.code(), Some(127), "{command}");
+    }
+    #[cfg(windows)]
+    {
+        std::fs::copy(
+            env!("CARGO_BIN_EXE_rash"),
+            path_dir.join("fallback.lua.exe"),
+        )
+        .unwrap();
+        for command in [
+            "fallback.lua --version",
+            "@println input | fallback.lua --version",
+        ] {
+            assert!(success(&run(command)).starts_with("rash "), "{command}");
+        }
+    }
 }
 
 #[test]

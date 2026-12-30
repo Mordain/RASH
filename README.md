@@ -115,8 +115,10 @@ repeats the latest command starting with that prefix. **Left** and **Right**
 move the edit cursor; **Home** and **End** jump to the command's beginning and
 end.
 
-All built-ins require a leading `@`. Unprefixed names resolve to aliases,
-BusyBox applets, or external commands instead. This is a breaking change:
+Aliases resolve first, followed by built-ins, Lua scripts, BusyBox applets,
+and external commands. Lua scripts can be invoked with or without `.lua` from
+the current directory or `PATH`. All built-ins require a leading `@`.
+This is a breaking change:
 update existing scripts, startup files, aliases, and recalled history commands
 that invoke built-ins. Built-ins: `@CD`, `@PWD`,
 `@PRINT`, `@PRINTLN`, `@SET`, `@UNSET`,
@@ -136,8 +138,8 @@ External command arguments follow `shlex` quoting rules. Use `|` to connect
 external commands, including BusyBox applets, with streaming operating-system
 pipes. `@PRINT`, `@PRINTLN`, `@PWD`, `@ENV`, `@SET` (listing), `@CONFIG`, `@STATUS`, `@HISTORY` (listing and
 searches), `@ALIAS` (listing), `@HELP`, and `@JOBS` can also be pipeline stages;
-their output is streamed. Lua scripts may also be stages, either as `file.lua`
-or `@run file.lua`. Lua stages run in separate RASH processes: they inherit the
+their output is streamed. Lua scripts may also be stages, entered as `file`,
+`file.lua`, or `@run file.lua`. Lua stages run in separate RASH processes: they inherit the
 current environment, working directory and aliases, but their shell-state
 changes do not affect the parent. Other built-ins cannot currently be pipeline
 stages. The pipeline status is the last stage's status; a command
@@ -169,8 +171,8 @@ on any platform. The config file, startup script, and history database all use
 that directory.
 
 When BusyBox is on `PATH`, its available applets take precedence over matching
-unprefixed aliases and external commands. Prefixed built-ins such as `@PWD` and
-`@CD` always select RASH built-ins. Set `shell.busybox` to a binary path
+external commands, after aliases, prefixed built-ins, and Lua scripts.
+Set `shell.busybox` to a binary path
 to use a different BusyBox executable, or to `false` to disable this behavior.
 
 Example:
@@ -215,6 +217,47 @@ and statuses; do not enter secrets unless recording is disabled. The earlier
 Run `@run examples/analog_clock.lua` in RASH for a live local-time clock. It
 adapts to terminal resizing; press Ctrl+C to stop. When output is redirected,
 it prints one clock frame at a default size.
+
+## Example: Two-panel file manager
+
+Run `@run examples/mc.lua [LEFT_DIR [RIGHT_DIR]]` for a Midnight Commander
+style file manager. It requires BusyBox and an interactive terminal.
+
+| Key | Action |
+| --- | --- |
+| Tab | Switch panels |
+| Up, Down, PageUp, PageDown, Home, End | Move the cursor |
+| Enter, Backspace | Open a directory, go to the parent |
+| g | Go to a path or drive, such as `D:` |
+| F3 | View the file or list the directory |
+| F4 | Edit the file |
+| F5, F6 | Copy or move to the other panel's directory |
+| F7, F8 | Create a directory, delete |
+| F10 or q | Quit |
+
+The digits 3 to 8 and 0 also work where a terminal reserves function keys.
+Choose an editor with `--editor COMMAND` or the `MC_EDITOR` environment
+variable (for example `@set MC_EDITOR="code --wait"`); the default is BusyBox
+`vi`. On Windows, BusyBox operations on non-ASCII paths are refused because
+BusyBox can act on the wrong files.
+
+The F3 viewer picks a converter from the file's content and extension. BusyBox
+covers text, hex, ZIP-based files (including Office and EPUB), tar and
+compressed archives, and printable strings from binaries. These programs on
+`PATH` improve other formats when present:
+
+| Files | Programs |
+| --- | --- |
+| PDF, documents | `pdftotext`, `pandoc`, `antiword`, `catdoc`, `xls2csv` |
+| Images, audio, video | `chafa`, `exiftool`, `ffprobe`, `magick` |
+| 7z, RAR, ISO | `7z`, `unrar`, `tar` |
+| Executables, classes, certificates | `objdump`, `readelf`, `javap`, `openssl` |
+| SQLite databases | `sqlite3` |
+
+Control sequences in the output are removed or replaced before display. Output
+is limited to 1 MiB. In the viewer, `x` toggles hex and `q`, Esc or F3 returns.
+Converters parse the file's contents, so keep them up to date when viewing
+untrusted files.
 
 ## Example: Game of Life
 

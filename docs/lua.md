@@ -34,6 +34,13 @@ other process and scripting details.
   files and inspect file metadata. Metadata fields are `name`, `path`, `size`,
   `modified`, and `attributes`.
 - `rash.which(command)`: find an executable on PATH or return `nil`.
+- `rash.read_dir(directory)`: return the directory's absolute path and an array
+  of its files and subdirectories, each with `name`, `dir`, `link`, and `size`.
+- `rash.read_key()`: wait for one key in a terminal. Returns the typed
+  character, `ctrl-x`, `resize` (Windows only), or a key name: `up`, `down`,
+  `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`,
+  `backspace`, `tab`, `enter`, `escape`, or `f1` to `f12`.
+- `rash.write(text)`: write UTF-8 text to standard output and flush it.
 - `rash.spawn(command, ...)`: start a child with standard streams disconnected
   and return its PID. `rash.terminate(pid)` stops and waits for a child started
   by the same Lua invocation. These children are separate from shell jobs.
@@ -58,7 +65,9 @@ other process and scripting details.
   ordinary numbers do not automatically become arbitrary-precision integers.
 
 Explicit script paths are interpreted as Lua regardless of extension, except
-`.bas` files, which are rejected. Direct shell invocation recognizes `.lua`
-files; use `@run` for an extensionless script. Interactive startup runs
+`.bas` files, which are rejected. Direct shell invocation finds `.lua` files
+with or without the extension in the current directory or on `PATH`. `@run`
+also adds `.lua` when no file has the exact name, but does not search `PATH`.
+Interactive startup runs
 `startup.lua` from the configuration directory if it exists.
 Existing `startup.bas` files are not changed or run.
