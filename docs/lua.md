@@ -61,6 +61,9 @@ other process and scripting details.
   `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`,
   `backspace`, `tab`, `enter`, `escape`, `f1` to `f12`, or `shift-f6`.
 - `rash.write(text)`: write UTF-8 text to standard output and flush it.
+- `rash.gfx`: minimal graphics using a [raylib](https://www.raylib.com/) 5
+  shared library, loaded only when `gfx.run` is called. See
+  [Graphics](#graphics).
 - `rash.spawn(command, ...)`: start a child with standard streams disconnected
   and return its PID. `rash.terminate(pid)` stops and waits for a child started
   by the same Lua invocation. These children are separate from shell jobs.
@@ -91,3 +94,34 @@ also adds `.lua` when no file has the exact name, but does not search `PATH`.
 Interactive startup runs
 `startup.lua` from the configuration directory if it exists.
 Existing `startup.bas` files are not changed or run.
+
+## Graphics
+
+`rash.gfx` loads a [raylib 5](https://www.raylib.com/) shared library the first
+time `gfx.run` is called. It uses the file named by `RASH_RAYLIB`, otherwise
+`raylib.dll` (`libraylib.so`/`.dylib` elsewhere) next to the `rash` executable
+or on PATH. The current directory is not searched on Windows.
+
+- `rash.gfx.run { draw = fn, update = fn, width = 800, height = 600,
+  title = "RASH", fps = 60 }`: open a window and run until it is closed or
+  Escape is pressed. Only `draw` is required. Each frame calls `update(dt)`,
+  with the elapsed seconds, then `draw()`.
+- `rash.gfx.clear(r, g, b)`: fill the window.
+- `rash.gfx.cube { size = 2, position = {x, y, z}, rotation = {x, y, z},
+  color = {r, g, b}, faces = {...}, edges = {r, g, b} }`: draw a cube seen by
+  a fixed camera. Rotation is in degrees. `faces` gives six colours (front,
+  back, left, right, top, bottom) and overrides `color`; `edges` adds an
+  outline. All fields are optional.
+- `rash.gfx.text(text, x, y, size, r, g, b)`: draw text at pixel coordinates.
+- `rash.gfx.image(pixels, width, height, x = 0, y = 0, scale = 1)`: draw an
+  image from a string of `width * height * 3` bytes, in rows of red, green and
+  blue values.
+- `rash.gfx.mouse()`: pointer position as `x, y`. `rash.gfx.wheel()`: wheel
+  movement this frame. `rash.gfx.mouse_pressed(button)`: whether `"left"`,
+  `"right"`, or `"middle"` was pressed this frame.
+- `rash.gfx.key_pressed(name)`: whether a key was pressed this frame. Names
+  are a letter, a digit, `space`, `enter`, `up`, `down`, `left`, or `right`.
+
+Colour components are integers from 0 to 255. `clear`, `cube`, `text`, and
+`image` work only inside `draw`; input functions work in `update` or `draw`
+while the window is open.

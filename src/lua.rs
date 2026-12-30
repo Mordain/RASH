@@ -560,6 +560,7 @@ fn with_runtime(
                 })?,
             )?;
         }
+        rash.set("gfx", crate::gfx::create(&lua, interrupt.clone())?)?;
         globals.set("rash", rash)?;
         run(&lua, &exit_status, interrupt.as_deref())
     });

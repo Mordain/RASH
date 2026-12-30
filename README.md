@@ -310,6 +310,23 @@ Because each subtree is connected before its sibling connector is carved, this
 recursion guarantees all rooms are reachable. Use `--help` to list dimensions,
 minimum partition size, and seed options.
 
+## Example: Rotating cube
+
+Run `@run examples/rotating_cube.lua` to open a window showing a spinning,
+six-coloured cube. Press Escape or close the window to quit. This needs a
+[raylib 5](https://github.com/raysan5/raylib/releases) shared library (on
+Windows, `raylib.dll` from `raylib-5.5_win64_mingw-w64.zip` or the MSVC zip)
+next to the `rash` executable, on PATH, or named by `RASH_RAYLIB`. The
+[graphics API](docs/lua.md#graphics) is described separately.
+
+## Example: Mandelbrot zoomer
+
+Run `@run examples/mandelbrot.lua` to explore the Mandelbrot set. Use the mouse
+wheel or left/right click to zoom, the left/right arrows to pan, the up/down
+arrows to change detail, R to reset, and Escape to quit. The picture sharpens
+progressively after each change. It needs raylib, as above. Deep zooms are
+limited by double-precision numbers.
+
 ## Security and trust
 
 Scripts and startup files run with the current operating-system user's

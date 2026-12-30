@@ -98,6 +98,27 @@ fn create_output_scripts(directory: &Path) {
 }
 
 #[test]
+fn graphics_report_misuse_and_a_missing_library() {
+    let directory = TestDirectory::new();
+    let script = directory.0.join("gfx.lua");
+    std::fs::write(
+        &script,
+        "print(pcall(rash.gfx.clear, 0, 0, 0))\nrash.gfx.run { draw = function() end }",
+    )
+    .unwrap();
+
+    let output = rash_command(&directory)
+        .env("RASH_RAYLIB", directory.0.join("missing-raylib"))
+        .arg(&script)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stdout).contains("can only be used inside draw()"));
+    assert!(text(&output.stderr).contains("cannot load"));
+}
+
+#[test]
 fn cli_uses_the_isolated_config_and_history_directory() {
     let directory = TestDirectory::new();
     let config = directory.0.join("config.toml");

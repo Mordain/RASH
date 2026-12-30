@@ -1,5 +1,6 @@
 mod completion;
 mod formatting;
+mod gfx;
 mod history;
 mod lua;
 mod process_status;
