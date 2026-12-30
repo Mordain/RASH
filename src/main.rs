@@ -7,15 +7,26 @@ mod services;
 mod shell;
 mod terminal_input;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "rash", version, about = "RASH command shell")]
+#[command(
+    name = "rash",
+    version,
+    about = "RASH command shell",
+    disable_help_flag = true
+)]
 struct Cli {
     #[arg(long, hide = true)]
     internal_pipeline: bool,
+    /// Set the configuration directory (absolute path; overrides RASH_CONFIG_DIR)
+    #[arg(short = 'd', long, value_name = "DIRECTORY")]
+    config_dir: Option<PathBuf>,
+    /// Print help
+    #[arg(short = 'h', long)]
+    help: bool,
     /// Execute a shell command
     #[arg(short = 'c')]
     command: Option<String>,
@@ -36,6 +47,26 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
+    if cli.help {
+        let directory = match shell::config_dir(cli.config_dir.as_deref()) {
+            Ok(path) => path.display().to_string(),
+            Err(error) => format!("unavailable ({error})"),
+        };
+        let mut command =
+            Cli::command().after_help(format!("Configuration directory: {directory}"));
+        if let Err(error) = command.print_help() {
+            eprintln!("rash: cannot print help: {error}");
+            std::process::exit(1);
+        }
+        println!();
+        return;
+    }
+    if let Some(directory) = cli.config_dir.as_deref() {
+        if let Err(error) = shell::config_dir(Some(directory)) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+    }
     if cli.command.is_none() {
         if let Some(path) = &cli.check {
             let result = lua::read_script(path).and_then(|source| {
@@ -64,7 +95,7 @@ fn main() {
             _ => Err("missing pipeline context".into()),
         }
     } else {
-        shell::Shell::new()
+        shell::Shell::new(cli.config_dir.as_deref())
     };
     let mut shell = match shell {
         Ok(shell) => shell,
@@ -116,10 +147,10 @@ mod tests {
                 .map(OsString::from)
                 .collect::<Vec<_>>()
         );
-        assert!(matches!(
-            Cli::try_parse_from(["rash", "--help"]),
-            Err(error) if error.kind() == clap::error::ErrorKind::DisplayHelp
-        ));
+        assert!(!cli.help);
+        assert!(cli.config_dir.is_none());
+        assert!(Cli::try_parse_from(["rash", "--help"]).unwrap().help);
+        assert!(Cli::try_parse_from(["rash", "-h"]).unwrap().help);
     }
 
     #[test]

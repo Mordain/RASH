@@ -70,6 +70,15 @@ fn success(output: &Output) -> String {
     text(&output.stdout)
 }
 
+fn create_output_scripts(directory: &Path) {
+    std::fs::write(
+        directory.join("emit.lua"),
+        "io.write(table.concat(arg)); io.flush()",
+    )
+    .unwrap();
+    std::fs::write(directory.join("emitln.lua"), "print(table.concat(arg))").unwrap();
+}
+
 #[test]
 fn cli_uses_the_isolated_config_and_history_directory() {
     let directory = TestDirectory::new();
@@ -116,6 +125,143 @@ fn config_directory_override_must_be_absolute() {
 }
 
 #[test]
+fn cli_config_directory_overrides_environment_and_is_shown_in_help() {
+    let directory = TestDirectory::new();
+    let configured = directory.0.join("config with spaces");
+    let other = directory.0.join("environment config");
+    std::fs::create_dir(&configured).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(
+        configured.join("config.toml"),
+        "[shell]\nprompt = 'cli-selected> '\nbusybox = false\n",
+    )
+    .unwrap();
+    std::fs::write(other.join("config.toml"), "[shell]\nprompt = 'wrong> '\n").unwrap();
+
+    let help = rash_command(&directory)
+        .env("RASH_CONFIG_DIR", &other)
+        .args(["--config-dir", configured.to_str().unwrap(), "--help"])
+        .output()
+        .unwrap();
+    let help = success(&help);
+    assert!(help.contains("--config-dir <DIRECTORY>"));
+    assert!(help.contains(&format!(
+        "Configuration directory: {}",
+        configured.display()
+    )));
+    assert!(!configured.join("history.sqlite3").exists());
+    let short_help = rash_command(&directory)
+        .env("RASH_CONFIG_DIR", &other)
+        .args(["-d", configured.to_str().unwrap(), "--help"])
+        .output()
+        .unwrap();
+    let short_help = success(&short_help);
+    assert!(short_help.contains("-d, --config-dir <DIRECTORY>"));
+    assert!(short_help.contains(&format!(
+        "Configuration directory: {}",
+        configured.display()
+    )));
+    let help = rash_command(&directory)
+        .env("RASH_CONFIG_DIR", &other)
+        .args(["--help", "--config-dir", configured.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(success(&help).contains(&format!(
+        "Configuration directory: {}",
+        configured.display()
+    )));
+    let env_help = rash_command(&directory)
+        .env("RASH_CONFIG_DIR", &other)
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(success(&env_help).contains(&format!("Configuration directory: {}", other.display())));
+    let default = if cfg!(windows) {
+        dirs::config_dir()
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")))
+            .join("rash")
+    } else {
+        dirs::config_dir()
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".config")
+            })
+            .join("rash")
+    };
+    let default_help = rash_command(&directory)
+        .env_remove("RASH_CONFIG_DIR")
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(
+        success(&default_help).contains(&format!("Configuration directory: {}", default.display()))
+    );
+
+    let output = rash_command(&directory)
+        .env("RASH_CONFIG_DIR", "invalid-relative-path")
+        .args([
+            "--config-dir",
+            configured.to_str().unwrap(),
+            "-c",
+            "@config",
+        ])
+        .output()
+        .unwrap();
+    let output = success(&output);
+    assert!(output.contains("cli-selected> "));
+    assert!(output.contains(&configured.join("config.toml").display().to_string()));
+    assert!(output.contains(&configured.join("startup.lua").display().to_string()));
+    assert!(output.contains(&configured.join("history.sqlite3").display().to_string()));
+    assert!(configured.join("history.sqlite3").is_file());
+    assert!(!other.join("history.sqlite3").exists());
+    let short_output = rash_command(&directory)
+        .env("RASH_CONFIG_DIR", &other)
+        .args(["-d", configured.to_str().unwrap(), "-c", "@config shell"])
+        .output()
+        .unwrap();
+    assert!(success(&short_output).contains("cli-selected> "));
+    let pipeline_script = configured.join("pipeline.lua");
+    std::fs::write(
+        &pipeline_script,
+        "assert(rash.run('@config configuration') == 0)",
+    )
+    .unwrap();
+    let script = shlex::try_quote(pipeline_script.to_str().unwrap()).unwrap();
+    let command = format!("@pwd | @run {script}");
+    let output = rash_command(&directory)
+        .env("RASH_CONFIG_DIR", &other)
+        .args(["--config-dir", configured.to_str().unwrap(), "-c", &command])
+        .output()
+        .unwrap();
+    assert!(success(&output).contains(&configured.join("config.toml").display().to_string()));
+
+    for (path, code, error) in [
+        ("", 2, "a value is required"),
+        ("relative", 1, "--config-dir must be an absolute path"),
+    ] {
+        let output = rash_command(&directory)
+            .args(["--config-dir", path, "-c", "@pwd"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        assert!(text(&output.stderr).contains(error));
+    }
+    let help = rash_command(&directory)
+        .args(["--config-dir", "relative", "--help"])
+        .output()
+        .unwrap();
+    assert!(success(&help).contains("unavailable (rash: --config-dir must be an absolute path)"));
+    let check = rash_command(&directory)
+        .args(["--config-dir", "relative", "--check"])
+        .arg(example("hello.lua"))
+        .output()
+        .unwrap();
+    assert_eq!(check.status.code(), Some(1));
+    assert!(text(&check.stderr).contains("--config-dir must be an absolute path"));
+}
+
+#[test]
 fn cli_runs_lua_commands_and_files() {
     let inline = rash(&["-l", "assert(_VERSION == 'Lua 5.4'); print('lua command')"]);
     assert_eq!(success(&inline), "lua command\n");
@@ -135,22 +281,31 @@ fn cli_runs_lua_commands_and_files() {
 }
 
 #[test]
-fn shell_print_builtins_concatenate_without_evaluating_expressions() {
-    assert_eq!(
-        success(&rash(&["-c", "@print 'hello ' world"])),
-        "hello world"
-    );
-    assert_eq!(success(&rash(&["-c", "@println '1 + 2'"])), "1 + 2\n");
-    assert_eq!(success(&rash(&["-c", "@println"])), "\n");
+fn removed_print_builtins_report_unknown_commands() {
+    for command in [
+        "@print hello",
+        "@println hello",
+        "@print | @pwd",
+        "@println | @pwd",
+    ] {
+        let output = rash(&["-c", command]);
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        assert!(
+            text(&output.stderr).contains("unknown built-in"),
+            "{command}"
+        );
+    }
+    let help = success(&rash(&["-c", "@help"]));
+    assert!(!help.contains("@print"));
 }
 
 #[test]
 fn watch_reports_invalid_arguments_without_starting_a_command() {
     for command in [
         "@watch",
-        "@watch -n 0 @println should-not-run",
-        "@watch -n nope @println should-not-run",
-        "@watch -x @println should-not-run",
+        "@watch -n 0 @pwd",
+        "@watch -n nope @pwd",
+        "@watch -x @pwd",
     ] {
         let output = rash(&["-c", command]);
         assert_eq!(output.status.code(), Some(2), "{command}");
@@ -185,18 +340,13 @@ fn builtin_prefix_distinguishes_external_commands_and_aliases() {
             .unwrap()
     };
     assert!(success(&run("println --version")).starts_with("rash "));
-    assert_eq!(success(&run("@PRINTLN --version")), "--version\n");
+    assert_eq!(run("@PRINTLN --version").status.code(), Some(1));
     let filter = if cfg!(windows) { "findstr" } else { "grep" };
     assert!(success(&run(&format!("println --version | {filter} rash"))).starts_with("rash "));
-    assert_eq!(
-        success(&run("@alias say=@println; say via-alias")),
-        "via-alias\n"
-    );
-    assert_eq!(
-        success(&run(&format!(
-            "@alias say=@println; say via-alias | {filter} via-alias"
-        ))),
-        "via-alias\n"
+    assert!(success(&run("@alias say=@status; say")).contains("Lua runtime:"));
+    assert!(
+        success(&run(&format!("@alias say=@status; say | {filter} runtime")))
+            .contains("Lua runtime:")
     );
     let output = run("@not_a_builtin");
     assert!(!output.status.success());
@@ -278,7 +428,10 @@ fn windows_commands_fall_back_to_common_executable_extensions() {
         "@echo off\r\nfindstr needle\r\n",
     )
     .unwrap();
-    assert_eq!(success(&run("@println needle | rash_filter")), "needle\n");
+    assert_eq!(
+        success(&run("rash_fallback needle two | rash_filter")),
+        "BAT:needle:two\n"
+    );
     let output_file = directory.0.join("redirected.txt");
     let output_path = shlex::try_quote(output_file.to_str().unwrap()).unwrap();
     assert_eq!(
@@ -301,7 +454,7 @@ fn windows_commands_fall_back_to_common_executable_extensions() {
     let output = run("rash_failure");
     assert_eq!(output.status.code(), Some(7));
     assert_eq!(text(&output.stdout), "failed-once\n");
-    let output = run("@println input | rash_failure");
+    let output = run("@pwd | rash_failure");
     assert_eq!(output.status.code(), Some(7));
     assert_eq!(text(&output.stdout), "failed-once\n");
 
@@ -339,25 +492,27 @@ fn windows_commands_fall_back_to_common_executable_extensions() {
 #[test]
 fn command_chains_short_circuit_and_return_the_last_executed_status() {
     let directory = TestDirectory::new();
+    create_output_scripts(&directory.0);
     for (command, expected, status) in [
-        ("@print A && @print B", "AB", 0),
-        ("@run && @print bad", "", 1),
-        ("@run || @print B", "B", 0),
-        ("@print A || @print bad", "A", 0),
-        ("@run; @print B", "B", 0),
-        ("@run && @print bad || @print C", "C", 0),
-        ("@print A || @print bad && @print B", "AB", 0),
-        ("@run || @print A && @print B", "AB", 0),
-        ("@print A && @run", "A", 1),
-        ("@run && @print bad; @print B", "B", 0),
-        ("@print A;", "A", 0),
+        ("emit A && emit B", "AB", 0),
+        ("@run && emit bad", "", 1),
+        ("@run || emit B", "B", 0),
+        ("emit A || emit bad", "A", 0),
+        ("@run; emit B", "B", 0),
+        ("@run && emit bad || emit C", "C", 0),
+        ("emit A || emit bad && emit B", "AB", 0),
+        ("@run || emit A && emit B", "AB", 0),
+        ("emit A && @run", "A", 1),
+        ("@run && emit bad; emit B", "B", 0),
+        ("emit A;", "A", 0),
         (
-            "@set RASH_CHAIN_TEST=works; @print $RASH_CHAIN_TEST",
+            "@set RASH_CHAIN_TEST=works; emit $RASH_CHAIN_TEST",
             "works",
             0,
         ),
     ] {
         let output = rash_command(&directory)
+            .current_dir(&directory.0)
             .args(["-c", command])
             .output()
             .unwrap();
@@ -369,27 +524,30 @@ fn command_chains_short_circuit_and_return_the_last_executed_status() {
 #[test]
 fn command_chains_respect_quotes_escapes_comments_and_syntax() {
     let directory = TestDirectory::new();
+    create_output_scripts(&directory.0);
     for (command, expected) in [
-        ("@print 'x;&&||'; @print '雪'", "x;&&||雪"),
-        (r"@print a\;b; @print \&\&; @print \|\|", "a;b&&||"),
-        ("@print A # ; @print bad", "A"),
-        ("@print A; # && @print bad", "A"),
+        ("emit 'x;&&||'; emit '雪'", "x;&&||雪"),
+        (r"emit a\;b; emit \&\&; emit \|\|", "a;b&&||"),
+        ("emit A # ; emit bad", "A"),
+        ("emit A; # && emit bad", "A"),
     ] {
         let output = rash_command(&directory)
+            .current_dir(&directory.0)
             .args(["-c", command])
             .output()
             .unwrap();
         assert_eq!(success(&output), expected, "{command}");
     }
     for command in [
-        "@print leaked &&",
-        "@print leaked || # comment",
-        "@print leaked; ; @print bad",
-        "@print leaked; | @print bad",
-        "@print leaked ||| @print bad",
-        "@print leaked; @print 'unterminated",
+        "emit leaked &&",
+        "emit leaked || # comment",
+        "emit leaked; ; emit bad",
+        "emit leaked; | emit bad",
+        "emit leaked ||| emit bad",
+        "emit leaked; emit 'unterminated",
     ] {
         let output = rash_command(&directory)
+            .current_dir(&directory.0)
             .args(["-c", command])
             .output()
             .unwrap();
@@ -402,15 +560,18 @@ fn command_chains_respect_quotes_escapes_comments_and_syntax() {
 #[test]
 fn command_chains_work_with_pipelines_redirection_and_lua() {
     let directory = TestDirectory::new();
+    create_output_scripts(&directory.0);
     let filter = if cfg!(windows) { "findstr" } else { "grep" };
-    let command = format!("@println hello | {filter} hello && @print done");
+    let command = format!("emitln hello | {filter} hello && emit done");
     let output = rash_command(&directory)
+        .current_dir(&directory.0)
         .args(["-c", &command])
         .output()
         .unwrap();
     assert_eq!(success(&output), "hello\ndone");
-    let command = format!("@println hello | {filter} missing || @print fallback");
+    let command = format!("emitln hello | {filter} missing || emit fallback");
     let output = rash_command(&directory)
+        .current_dir(&directory.0)
         .args(["-c", &command])
         .output()
         .unwrap();
@@ -420,19 +581,23 @@ fn command_chains_work_with_pipelines_redirection_and_lua() {
     let skipped_path = directory.0.join("skipped-output.txt");
     let output_arg = shlex::try_quote(output_path.to_str().unwrap()).unwrap();
     let skipped_arg = shlex::try_quote(skipped_path.to_str().unwrap()).unwrap();
-    let command = format!(
-        "@print one > {output_arg}; @print two >> {output_arg}; @run && @print bad > {skipped_arg}"
-    );
+    let command =
+        format!("@pwd > {output_arg}; @pwd >> {output_arg}; @run && @pwd > {skipped_arg}");
     let output = rash_command(&directory)
+        .current_dir(&directory.0)
         .args(["-c", &command])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(std::fs::read_to_string(output_path).unwrap(), "onetwo");
+    assert_eq!(
+        std::fs::read_to_string(output_path).unwrap(),
+        format!("{}\n{}\n", directory.0.display(), directory.0.display())
+    );
     assert!(!skipped_path.exists());
 
     let output = rash_command(&directory)
-        .args(["-l", "assert(rash.run('@run || @print lua') == 0)"])
+        .current_dir(&directory.0)
+        .args(["-l", "assert(rash.run('@run || emit lua') == 0)"])
         .output()
         .unwrap();
     assert_eq!(success(&output), "lua");
@@ -741,7 +906,7 @@ fn lua_scripts_can_produce_and_consume_pipeline_streams() {
         .unwrap();
     assert_eq!(success(&output), "HELLO:argument\n");
 
-    let command = format!("@println hello | {consumer} direct");
+    let command = format!("{producer} | {consumer} direct");
     let output = rash_command(&directory)
         .args(["-c", &command])
         .output()
@@ -750,7 +915,7 @@ fn lua_scripts_can_produce_and_consume_pipeline_streams() {
 
     let redirected = directory.0.join("lua-output.txt");
     let redirected_arg = shlex::try_quote(redirected.to_str().unwrap()).unwrap();
-    let command = format!("@println hello | @run {consumer} saved > {redirected_arg}");
+    let command = format!("{producer} | @run {consumer} saved > {redirected_arg}");
     let output = rash_command(&directory)
         .args(["-c", &command])
         .output()
@@ -765,7 +930,7 @@ fn lua_scripts_can_produce_and_consume_pipeline_streams() {
 
     let directory_arg = shlex::try_quote(directory.0.to_str().unwrap()).unwrap();
     let command =
-        format!("@cd {directory_arg}; @println hello | @run 'pipeline consumer.lua' relative");
+        format!("@cd {directory_arg}; {producer} | @run 'pipeline consumer.lua' relative");
     let output = rash_command(&directory)
         .args(["-c", &command])
         .output()
@@ -775,7 +940,7 @@ fn lua_scripts_can_produce_and_consume_pipeline_streams() {
     let failing = directory.0.join("fail.lua");
     std::fs::write(&failing, "os.exit(7)").unwrap();
     let failing = shlex::try_quote(failing.to_str().unwrap()).unwrap();
-    let command = format!("@println hello | @run {failing}");
+    let command = format!("{producer} | @run {failing}");
     let output = rash_command(&directory)
         .args(["-c", &command])
         .output()
@@ -789,8 +954,10 @@ fn command_resolution_prefers_aliases_lua_busybox_then_path() {
     let directory = TestDirectory::new();
     let local = directory.0.join("local");
     let path_dir = directory.0.join("path");
+    let lua_dir = directory.0.join("scripts folder");
     std::fs::create_dir(&local).unwrap();
     std::fs::create_dir(&path_dir).unwrap();
+    std::fs::create_dir(&lua_dir).unwrap();
     #[cfg(windows)]
     let (busybox, source) = (
         directory.0.join("busybox.cmd"),
@@ -810,7 +977,10 @@ fn command_resolution_prefers_aliases_lua_busybox_then_path() {
     let config = directory.0.join("config.toml");
     std::fs::write(
         &config,
-        format!("[shell]\nbusybox = {:?}\n", busybox.to_string_lossy()),
+        format!(
+            "[shell]\nbusybox = {:?}\nlua_dir = 'scripts folder'\n",
+            busybox.to_string_lossy()
+        ),
     )
     .unwrap();
     let executable = if cfg!(windows) {
@@ -820,9 +990,18 @@ fn command_resolution_prefers_aliases_lua_busybox_then_path() {
     };
     std::fs::copy(env!("CARGO_BIN_EXE_rash"), path_dir.join(executable)).unwrap();
     let local_script = local.join("priority_tool.lua");
+    let configured_script = lua_dir.join("priority_tool.lua");
     let path_script = path_dir.join("priority_tool.lua");
     std::fs::write(&local_script, "print('local'); os.exit(7)").unwrap();
+    std::fs::write(&configured_script, "print('configured'); os.exit(9)").unwrap();
     std::fs::write(&path_script, "print('path'); os.exit(8)").unwrap();
+    std::fs::write(local.join("alias_output.lua"), "print(arg[1])").unwrap();
+    std::fs::write(lua_dir.join("configured_inner.lua"), "print('inner')").unwrap();
+    std::fs::write(
+        lua_dir.join("configured_outer.lua"),
+        "assert(rash.run('configured_inner') == 0)",
+    )
+    .unwrap();
     let nested = local.join("nested");
     std::fs::create_dir(&nested).unwrap();
     std::fs::write(nested.join("args.lua"), "print(arg[1])").unwrap();
@@ -832,6 +1011,8 @@ fn command_resolution_prefers_aliases_lua_busybox_then_path() {
         "print('wrong')",
     )
     .unwrap();
+    std::fs::create_dir(lua_dir.join("path_only")).unwrap();
+    std::fs::write(lua_dir.join("path_only").join("args.lua"), "print('wrong')").unwrap();
     let path = std::env::join_paths(std::iter::once(path_dir.clone()).chain(
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
     ))
@@ -844,11 +1025,7 @@ fn command_resolution_prefers_aliases_lua_busybox_then_path() {
             .output()
             .unwrap()
     };
-    for command in [
-        "priority_tool",
-        "priority_tool.lua",
-        "@println input | priority_tool",
-    ] {
+    for command in ["priority_tool", "priority_tool.lua", "@pwd | priority_tool"] {
         let output = run(command);
         assert_eq!(output.status.code(), Some(7), "{command}");
         assert_eq!(text(&output.stdout), "local\n", "{command}");
@@ -858,20 +1035,20 @@ fn command_resolution_prefers_aliases_lua_busybox_then_path() {
     assert_eq!(text(&output.stdout), "local\n");
     for command in [
         "nested/args value",
-        "@println input | nested/args value",
+        "@pwd | nested/args value",
         "@run nested/args value",
-        "@println input | @run nested/args value",
+        "@pwd | @run nested/args value",
     ] {
         assert_eq!(success(&run(command)), "value\n", "{command}");
     }
-    for command in ["path_only/args", "@println input | path_only/args"] {
+    for command in ["path_only/args", "@pwd | path_only/args"] {
         assert_eq!(run(command).status.code(), Some(127), "{command}");
     }
     for command in [
-        "@alias priority_tool=@println; priority_tool alias-wins",
-        "@alias priority_tool.lua=@println; priority_tool.lua alias-wins",
-        "@alias priority_tool=@println; @println input | priority_tool alias-wins",
-        "@alias @pwd=@println; @pwd alias-wins",
+        "@alias priority_tool=alias_output; priority_tool alias-wins",
+        "@alias priority_tool.lua=alias_output; priority_tool.lua alias-wins",
+        "@alias priority_tool=alias_output; @pwd | priority_tool alias-wins",
+        "@alias @pwd=alias_output; @pwd alias-wins",
     ] {
         assert_eq!(success(&run(command)), "alias-wins\n", "{command}");
     }
@@ -879,21 +1056,35 @@ fn command_resolution_prefers_aliases_lua_busybox_then_path() {
     for command in [
         "priority_tool",
         "priority_tool.lua",
-        "@println input | priority_tool",
+        "@pwd | priority_tool",
+        "@cd nested; priority_tool",
     ] {
+        let output = run(command);
+        assert_eq!(output.status.code(), Some(9), "{command}");
+        assert_eq!(text(&output.stdout), "configured\n", "{command}");
+    }
+    assert_eq!(success(&run("@pwd | configured_outer")), "inner\n");
+    assert_eq!(run("@run priority_tool").status.code(), Some(1));
+    assert_eq!(run("./priority_tool").status.code(), Some(127));
+    assert_eq!(run("@pwd | ./priority_tool").status.code(), Some(127));
+    assert!(
+        success(&run("@config shell")).contains(&format!("Lua directory: {}", lua_dir.display()))
+    );
+    std::fs::remove_file(configured_script).unwrap();
+    for command in ["priority_tool", "priority_tool.lua", "@pwd | priority_tool"] {
         let output = run(command);
         assert_eq!(output.status.code(), Some(8), "{command}");
         assert_eq!(text(&output.stdout), "path\n", "{command}");
     }
     std::fs::remove_file(path_script).unwrap();
-    for command in ["priority_tool", "@println input | priority_tool"] {
+    for command in ["priority_tool", "@pwd | priority_tool"] {
         assert_eq!(run(command).status.code(), Some(17), "{command}");
     }
     std::fs::write(&config, "[shell]\nbusybox = false\n").unwrap();
     assert!(success(&run("priority_tool --version")).starts_with("rash "));
     for command in [
         "nonexistent_priority.lua",
-        "@println input | nonexistent_priority.lua",
+        "@pwd | nonexistent_priority.lua",
     ] {
         assert_eq!(run(command).status.code(), Some(127), "{command}");
     }
@@ -904,12 +1095,41 @@ fn command_resolution_prefers_aliases_lua_busybox_then_path() {
             path_dir.join("fallback.lua.exe"),
         )
         .unwrap();
-        for command in [
-            "fallback.lua --version",
-            "@println input | fallback.lua --version",
-        ] {
+        for command in ["fallback.lua --version", "@pwd | fallback.lua --version"] {
             assert!(success(&run(command)).starts_with("rash "), "{command}");
         }
+    }
+}
+
+#[test]
+fn lua_directory_accepts_absolute_paths_and_reports_invalid_settings() {
+    let directory = TestDirectory::new();
+    let lua_dir = directory.0.join("absolute scripts");
+    let work_dir = directory.0.join("work");
+    std::fs::create_dir(&lua_dir).unwrap();
+    std::fs::create_dir(&work_dir).unwrap();
+    std::fs::write(lua_dir.join("rash_configured_script.lua"), "print('found')").unwrap();
+    let config = directory.0.join("config.toml");
+    std::fs::write(
+        &config,
+        format!("[shell]\nlua_dir = {:?}\n", lua_dir.to_string_lossy()),
+    )
+    .unwrap();
+    let run = |command: &str| {
+        rash_command(&directory)
+            .current_dir(&work_dir)
+            .args(["-c", command])
+            .output()
+            .unwrap()
+    };
+    assert_eq!(success(&run("rash_configured_script")), "found\n");
+
+    for setting in ["42", "''"] {
+        std::fs::write(&config, format!("[shell]\nlua_dir = {setting}\n")).unwrap();
+        let output = run("rash_configured_script");
+        assert_eq!(output.status.code(), Some(127));
+        assert!(text(&output.stderr).contains("shell.lua_dir must be a non-empty string"));
+        assert!(success(&run("@config shell")).contains("Lua directory: not configured"));
     }
 }
 
@@ -935,7 +1155,7 @@ fn lua_pipeline_stages_inherit_shell_state_without_changing_the_parent() {
     let script = shlex::try_quote(script.to_str().unwrap()).unwrap();
     let command = format!(
         "@alias session_alias=pwd; @set RASH_PIPELINE_TEST_VALUE=changed; \
-         @print input | @run {script}; @alias"
+         @pwd | @run {script}; @alias"
     );
     let output = rash_command(&directory)
         .args(["-c", &command])
@@ -1026,15 +1246,15 @@ fn builtin_pipeline_output_streams_more_than_a_pipe_buffer() {
 fn history_expansion_can_start_a_command_chain() {
     let directory = TestDirectory::new();
     let first = rash_command(&directory)
-        .args(["-c", "@print first"])
+        .args(["-c", "@alias first=pwd"])
         .output()
         .unwrap();
-    assert_eq!(success(&first), "first");
+    assert_eq!(success(&first), "");
     let second = rash_command(&directory)
-        .args(["-c", "!! && @print later"])
+        .args(["-c", "!! && @alias second=pwd"])
         .output()
         .unwrap();
-    assert_eq!(success(&second), "@print first && @print later\nfirstlater");
+    assert_eq!(success(&second), "@alias first=pwd && @alias second=pwd\n");
     let db = rusqlite::Connection::open(directory.0.join("history.sqlite3")).unwrap();
     let commands = db
         .prepare("SELECT command FROM commands ORDER BY id")
@@ -1043,7 +1263,10 @@ fn history_expansion_can_start_a_command_chain() {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(commands, ["@print first", "@print first && @print later"]);
+    assert_eq!(
+        commands,
+        ["@alias first=pwd", "@alias first=pwd && @alias second=pwd"]
+    );
 }
 
 #[test]
@@ -1071,7 +1294,7 @@ fn lua_exec_preserves_argument_boundaries_and_child_status() {
         &script,
         r#"local status = rash.exec(arg[1], {"-l", "assert('a b' == 'a b'); os.exit(7)"})
            assert(status == 7)
-           assert(rash.exec(arg[1], {"-c", "@print nested"}) == 0)
+           assert(rash.exec(arg[1], {"-c", "@pwd"}) == 0)
            assert(not pcall(rash.exec, arg[1], {"-l", 2}))"#,
     )
     .unwrap();
@@ -1079,14 +1302,17 @@ fn lua_exec_preserves_argument_boundaries_and_child_status() {
         .args([script.to_str().unwrap(), env!("CARGO_BIN_EXE_rash")])
         .output()
         .unwrap();
-    assert_eq!(success(&output), "nested");
+    assert_eq!(
+        success(&output),
+        format!("{}\n", Path::new(env!("CARGO_MANIFEST_DIR")).display())
+    );
     let history = directory.0.join("history.sqlite3");
     assert!(history.is_file());
     let db = rusqlite::Connection::open(history).unwrap();
     let command: String = db
         .query_row("SELECT command FROM commands", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(command, "@print nested");
+    assert_eq!(command, "@pwd");
 }
 
 #[test]

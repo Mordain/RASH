@@ -92,9 +92,9 @@ The interactive shell and `-c` share command parsing and dispatch:
 @pwd
 @cd "some folder"
 echo "hello" | findstr hello
-@pwd && @print "success"
-@pwd || @print "failed"
-@print "first"; @print "second"
+@pwd && @status
+@pwd || @status
+@pwd; @status
 @history search echo
 @history prefix @cd
 @history fuzzy p w d
@@ -117,16 +117,18 @@ end.
 
 Aliases resolve first, followed by built-ins, Lua scripts, BusyBox applets,
 and external commands. Lua scripts can be invoked with or without `.lua` from
-the current directory or `PATH`. All built-ins require a leading `@`.
+the current directory, the configured Lua directory, or `PATH`, in that order.
+All built-ins require a leading `@`.
 This is a breaking change:
 update existing scripts, startup files, aliases, and recalled history commands
 that invoke built-ins. Built-ins: `@CD`, `@PWD`,
-`@PRINT`, `@PRINTLN`, `@SET`, `@UNSET`,
+`@SET`, `@UNSET`,
 `@ENV`, `@CONFIG`, `@STATUS`, `@HISTORY`, `@ALIAS`, `@HELP`, `@JOBS`, `@WAIT`, `@KILL`, `@WATCH`,
 `@RUN`, and `@EXIT`. `@RUN FILE.lua [ARGS...]` runs a Lua script from the
-current shell. `@PRINT` concatenates its arguments without a separator or newline;
-`@PRINTLN` does the same and adds a newline. `@CONFIG` shows the shell version, working directory, prompt
-template, configuration and startup paths and their status, history settings,
+current shell. Lua scripts can use `print(...)` or `io.write(...)` for output.
+The former `@print` and `@println` built-ins have been removed.
+`@CONFIG` shows the shell version, working directory, prompt
+template, Lua directory, configuration and startup paths and their status, history settings,
 and BusyBox availability. Use `@CONFIG SHELL`, `@CONFIG CONFIGURATION`,
 `@CONFIG HISTORY`, or `@CONFIG BUSYBOX` to display one section. The BusyBox
 executable is shown as configured (a command name is looked up on `PATH`).
@@ -136,7 +138,7 @@ and sampled resident code and data memory on Windows and Linux.
 
 External command arguments follow `shlex` quoting rules. Use `|` to connect
 external commands, including BusyBox applets, with streaming operating-system
-pipes. `@PRINT`, `@PRINTLN`, `@PWD`, `@ENV`, `@SET` (listing), `@CONFIG`, `@STATUS`, `@HISTORY` (listing and
+pipes. `@PWD`, `@ENV`, `@SET` (listing), `@CONFIG`, `@STATUS`, `@HISTORY` (listing and
 searches), `@ALIAS` (listing), `@HELP`, and `@JOBS` can also be pipeline stages;
 their output is streamed. Lua scripts may also be stages, entered as `file`,
 `file.lua`, or `@run file.lua`. Lua stages run in separate RASH processes: they inherit the
@@ -167,13 +169,20 @@ RASH reads optional TOML from:
   `~/.config/rash/config.toml`
 
 Set `RASH_CONFIG_DIR` to an absolute directory path to override this location
-on any platform. The config file, startup script, and history database all use
-that directory.
+on any platform. Alternatively, pass `-d DIRECTORY` (or `--config-dir DIRECTORY`) before any
+script name; it also requires an absolute path and takes precedence over
+`RASH_CONFIG_DIR`. The config file, startup script, and history database all
+use that directory. `rash --help` displays the effective configuration
+directory, including any override supplied before or after `--help`.
 
 When BusyBox is on `PATH`, its available applets take precedence over matching
 external commands, after aliases, prefixed built-ins, and Lua scripts.
 Set `shell.busybox` to a binary path
 to use a different BusyBox executable, or to `false` to disable this behavior.
+Set `shell.lua_dir` to a folder to search for Lua commands after the current
+directory and before `PATH`. Relative paths are relative to the configuration
+directory; omit the setting to disable this search. It does not affect explicit
+paths or `@run`. Run `@config shell` to see the configured folder.
 
 Example:
 
@@ -181,6 +190,7 @@ Example:
 [shell]
 prompt = "{esc}[1;32m{user}{esc}[0m@{esc}[1;31m{host}{esc}[0m:{esc}[1;35m{cwd}{esc}[0m [{status}]$ "
 busybox = "busybox"
+# lua_dir = "scripts"
 
 [history]
 enabled = true

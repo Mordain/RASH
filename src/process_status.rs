@@ -36,6 +36,14 @@ pub fn write_status(cwd: &Path, args: &[String], output: &mut dyn Write) -> io::
     writeln!(output, "  Working directory: {}", cwd.display())?;
     writeln!(output, "Application:")?;
     writeln!(output, "  RASH version: {}", env!("CARGO_PKG_VERSION"))?;
+    writeln!(output, "Build:")?;
+    writeln!(output, "  Compiler: {}", env!("RASH_BUILD_RUSTC"))?;
+    writeln!(output, "  Target: {}", env!("RASH_BUILD_TARGET"))?;
+    writeln!(
+        output,
+        "  Linker driver (build-time probe): {}",
+        env!("RASH_BUILD_LINKER")
+    )?;
     writeln!(output, "Scripting:")?;
     writeln!(output, "  Lua runtime: {lua_version} (embedded)")?;
     writeln!(output, "  Lua state: fresh per invocation")?;

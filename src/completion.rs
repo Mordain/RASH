@@ -6,8 +6,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const BUILTINS: &[&str] = &[
-    "alias", "cd", "config", "env", "exit", "help", "history", "jobs", "kill", "print", "println",
-    "pwd", "run", "set", "status", "unset", "wait", "watch",
+    "alias", "cd", "config", "env", "exit", "help", "history", "jobs", "kill", "pwd", "run", "set",
+    "status", "unset", "wait", "watch",
 ];
 
 #[derive(Default)]
@@ -456,6 +456,10 @@ mod tests {
         assert!(replacements(&state, "@his").1.contains(&"@history".into()));
         assert!(replacements(&state, "@stat").1.contains(&"@status".into()));
         assert!(replacements(&state, "@wat").1.contains(&"@watch".into()));
+        assert!(!replacements(&state, "@print").1.contains(&"@print".into()));
+        assert!(!replacements(&state, "@print")
+            .1
+            .contains(&"@println".into()));
         assert!(replacements(&state, "shor").1.contains(&"shortcut".into()));
         assert!(replacements(&state, "l").1.contains(&"ls".into()));
         let line = "echo x | @his";

@@ -178,6 +178,7 @@ pub struct Shell {
     config_path: PathBuf,
     config_status: ConfigStatus,
     startup_path: PathBuf,
+    lua_dir: Option<PathBuf>,
     busybox: Option<String>,
     busybox_status: Option<Result<(), String>>,
     busybox_applets: HashSet<String>,
@@ -187,8 +188,8 @@ pub struct Shell {
 }
 
 impl Shell {
-    pub fn new() -> Result<Self, String> {
-        let mut shell = Self::with_config_directory(config_dir()?);
+    pub fn new(config_directory: Option<&Path>) -> Result<Self, String> {
+        let mut shell = Self::with_config_directory(config_dir(config_directory)?);
         shell.load_config();
         Ok(shell)
     }
@@ -204,6 +205,7 @@ impl Shell {
             config_path: config_directory.join("config.toml"),
             config_status: ConfigStatus::NotFound,
             startup_path: config_directory.join("startup.lua"),
+            lua_dir: None,
             busybox: Some("busybox".into()),
             busybox_status: None,
             busybox_applets: HashSet::new(),
@@ -237,6 +239,8 @@ impl Shell {
             .to_string();
         shell.busybox = serde_json::from_value(field("busybox")?.clone())
             .map_err(|error| format!("invalid pipeline BusyBox setting: {error}"))?;
+        shell.lua_dir = serde_json::from_value(field("lua_dir")?.clone())
+            .map_err(|error| format!("invalid pipeline Lua directory: {error}"))?;
         shell.script_depth = field("script_depth")?
             .as_u64()
             .and_then(|depth| usize::try_from(depth).ok())
@@ -262,6 +266,7 @@ impl Shell {
             "history_limit": self.history.limit,
             "prompt": self.prompt,
             "busybox": self.busybox,
+            "lua_dir": self.lua_dir,
             "script_depth": self.script_depth,
             "config_status": match self.config_status {
                 ConfigStatus::NotFound => "not_found",
@@ -535,6 +540,25 @@ impl Shell {
             if let Some(prompt) = shell.get("prompt").and_then(toml::Value::as_str) {
                 self.prompt = prompt.to_string();
             }
+            if let Some(value) = shell.get("lua_dir") {
+                match value.as_str() {
+                    Some(path) if !path.is_empty() => {
+                        let directory = self
+                            .config_path
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(path);
+                        match std::path::absolute(&directory) {
+                            Ok(path) => self.lua_dir = Some(path),
+                            Err(error) => eprintln!(
+                                "rash: cannot resolve shell.lua_dir {}: {error}",
+                                directory.display()
+                            ),
+                        }
+                    }
+                    _ => eprintln!("rash: shell.lua_dir must be a non-empty string"),
+                }
+            }
             match shell.get("busybox") {
                 Some(toml::Value::Boolean(false)) => self.busybox = None,
                 Some(toml::Value::String(path)) => {
@@ -791,6 +815,11 @@ impl Shell {
             return Ok(Some(script));
         }
         if !path.is_absolute() && path.components().count() == 1 {
+            if let Some(directory) = &self.lua_dir {
+                if let Some(script) = find(directory.join(&candidate))? {
+                    return Ok(Some(script));
+                }
+            }
             if let Some(paths) = env::var_os("PATH") {
                 for directory in env::split_paths(&paths) {
                     if let Some(script) = find(self.cwd.join(directory).join(&candidate))? {
@@ -1076,15 +1105,6 @@ impl Shell {
         output: &mut dyn Write,
     ) -> Option<Result<(), String>> {
         let result = match tokens[0].to_ascii_lowercase().as_str() {
-            "print" | "println" => {
-                let result = tokens[1..].iter().try_for_each(|token| write!(output, "{token}"));
-                result.and_then(|()| {
-                    if tokens[0].eq_ignore_ascii_case("println") {
-                        writeln!(output)?;
-                    }
-                    output.flush()
-                }).map_err(|error| error.to_string())
-            }
             "pwd" => writeln!(output, "{}", self.cwd.display()).map_err(|e| e.to_string()),
             "env" => list_environment(output).map_err(|e| e.to_string()),
             "set" => Self::execute_set(&tokens[1..], output),
@@ -1110,7 +1130,7 @@ impl Shell {
                 .map_err(|e| e.to_string()),
             "help" => write!(
                 output,
-                "Built-ins: @cd @pwd @print @println @set @unset @env @config @status @history @alias @help @jobs @wait @kill @watch @run @exit\nFor Lua scripting, see docs/lua.md\n"
+                "Built-ins: @cd @pwd @set @unset @env @config @status @history @alias @help @jobs @wait @kill @watch @run @exit\nFor Lua scripting, see docs/lua.md\n"
             )
             .map_err(|e| e.to_string()),
             "jobs" => match &tokens[1..] {
@@ -1328,6 +1348,10 @@ impl Shell {
             writeln!(output, "  Version: {}", env!("CARGO_PKG_VERSION"))?;
             writeln!(output, "  Working directory: {}", self.cwd.display())?;
             writeln!(output, "  Prompt template: {:?}", self.prompt)?;
+            match &self.lua_dir {
+                Some(directory) => writeln!(output, "  Lua directory: {}", directory.display())?,
+                None => writeln!(output, "  Lua directory: not configured")?,
+            }
         }
         if includes("configuration") {
             let config_status = match self.config_status {
@@ -1652,7 +1676,13 @@ fn finish_foreground(child: &mut Child, interrupt: Option<&AtomicBool>) -> io::R
     }
 }
 
-fn config_dir() -> Result<PathBuf, String> {
+pub fn config_dir(command_line: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(path) = command_line {
+        if !path.is_absolute() {
+            return Err("rash: --config-dir must be an absolute path".into());
+        }
+        return Ok(path.to_path_buf());
+    }
     if let Some(override_dir) = env::var_os("RASH_CONFIG_DIR") {
         let path = PathBuf::from(override_dir);
         if !path.is_absolute() {
@@ -1981,8 +2011,6 @@ fn is_shell_internal(name: &str) -> bool {
             | "history"
             | "jobs"
             | "kill"
-            | "print"
-            | "println"
             | "run"
             | "set"
             | "status"
@@ -2039,17 +2067,7 @@ fn parse_watch(args: &[String]) -> Result<(Duration, String), String> {
 fn is_output_builtin(name: &str) -> bool {
     matches!(
         name,
-        "print"
-            | "println"
-            | "pwd"
-            | "env"
-            | "set"
-            | "history"
-            | "alias"
-            | "config"
-            | "status"
-            | "help"
-            | "jobs"
+        "pwd" | "env" | "set" | "history" | "alias" | "config" | "status" | "help" | "jobs"
     )
 }
 
@@ -2180,6 +2198,7 @@ mod tests {
             config_path: directory.join("config.toml"),
             config_status: ConfigStatus::NotFound,
             startup_path: directory.join("startup.lua"),
+            lua_dir: None,
             busybox: None,
             busybox_status: None,
             busybox_applets: HashSet::new(),
@@ -2211,13 +2230,12 @@ mod tests {
                 .map(|value| value.to_string())
                 .collect::<Vec<_>>()
         };
-        let (interval, command) = parse_watch(&args(&["@println", "hello world"])).unwrap();
+        let (interval, command) = parse_watch(&args(&["@alias", "hello world"])).unwrap();
         assert_eq!(interval, std::time::Duration::from_secs(2));
-        assert_eq!(shlex::split(&command).unwrap(), ["@println", "hello world"]);
-        let (interval, command) =
-            parse_watch(&args(&["-n", "0.125", "@println hi | cat"])).unwrap();
+        assert_eq!(shlex::split(&command).unwrap(), ["@alias", "hello world"]);
+        let (interval, command) = parse_watch(&args(&["-n", "0.125", "@pwd | cat"])).unwrap();
         assert_eq!(interval, std::time::Duration::from_millis(125));
-        assert_eq!(command, "@println hi | cat");
+        assert_eq!(command, "@pwd | cat");
         for values in [
             vec![],
             vec!["-n"],
@@ -2308,6 +2326,12 @@ mod tests {
         let text = std::fs::read_to_string(&output).unwrap();
         assert!(text.contains(&format!("ID: {}", std::process::id())));
         assert!(text.contains(&format!("RASH version: {}", env!("CARGO_PKG_VERSION"))));
+        assert!(text.contains(&format!("Compiler: {}", env!("RASH_BUILD_RUSTC"))));
+        assert!(text.contains(&format!("Target: {}", env!("RASH_BUILD_TARGET"))));
+        assert!(text.contains(&format!(
+            "Linker driver (build-time probe): {}",
+            env!("RASH_BUILD_LINKER")
+        )));
         let version: String = mlua::Lua::new().globals().get("_VERSION").unwrap();
         assert!(text.contains(&format!("Lua runtime: {version} (embedded)")));
         assert!(text.contains("Code (executable pages):"));
@@ -2411,11 +2435,11 @@ mod tests {
         assert!(split_pipeline("cat | ").is_err());
         assert!(split_pipeline("cat | 'unterminated").is_err());
         assert!(split_pipeline("echo test # | comment").unwrap().is_none());
-        assert!(parse_pipeline_command("@PRINTLN 1 < 2 | cat").is_err());
-        let stages = parse_pipeline_command("@PRINTLN '1 < 2' > output | cat")
+        assert!(parse_pipeline_command("@PWD 1 < 2 | cat").is_err());
+        let stages = parse_pipeline_command("@PWD '1 < 2' > output | cat")
             .unwrap()
             .unwrap();
-        assert_eq!(stages[0].source.trim(), "@PRINTLN '1 < 2'");
+        assert_eq!(stages[0].source.trim(), "@PWD '1 < 2'");
         assert_eq!(stages[0].redirects[0].path, "output");
     }
 
@@ -2451,21 +2475,21 @@ mod tests {
     fn prefixed_builtins_and_aliases_dispatch_consistently() {
         let directory = TestDirectory::new();
         let mut shell = test_shell(&directory);
-        shell.aliases.insert("print".into(), "'".into());
-        assert_eq!(shell.execute_line("@print direct"), 0);
-        assert_eq!(shell.execute_line("@print direct > output.txt"), 0);
+        shell.aliases.insert("pwd".into(), "'".into());
+        assert_eq!(shell.execute_line("@pwd"), 0);
+        assert_eq!(shell.execute_line("@pwd > output.txt"), 0);
         assert_eq!(
             std::fs::read(directory.0.join("output.txt")).unwrap(),
-            b"direct"
+            format!("{}\n", directory.0.display()).as_bytes()
         );
 
-        shell.aliases.insert("say".into(), "@println".into());
-        assert_eq!(shell.execute_line("say 'two words' > output.txt"), 0);
+        shell.aliases.insert("say".into(), "@pwd".into());
+        assert_eq!(shell.execute_line("say > output.txt"), 0);
         assert_eq!(
             std::fs::read(directory.0.join("output.txt")).unwrap(),
-            b"two words\n"
+            format!("{}\n", directory.0.display()).as_bytes()
         );
-        assert_eq!(shell.execute_line("say hello | @cd ."), 1);
+        assert_eq!(shell.execute_line("say | @cd ."), 1);
     }
 
     #[test]
@@ -2510,7 +2534,10 @@ mod tests {
             data
         );
 
-        let command = format!(r#"@PRINTLN "hello | world" | {filter} hello"#);
+        shell
+            .aliases
+            .insert("testalias".into(), "hello | world".into());
+        let command = format!("@alias | {filter} hello");
         let stages = parse_pipeline_command(&command).unwrap().unwrap();
         assert_eq!(
             shell.execute_pipeline(stages, Some(std::fs::File::create(&output).unwrap())),
@@ -2520,7 +2547,7 @@ mod tests {
             std::fs::read_to_string(&output)
                 .unwrap()
                 .replace("\r\n", "\n"),
-            "hello | world\n"
+            "testalias=hello | world\n"
         );
 
         shell
@@ -2620,11 +2647,13 @@ mod tests {
         shell.aliases.remove("pwd");
         assert_eq!(shell.execute_line("pwd"), 9);
         assert_eq!(shell.execute_line("pwd > pwd.txt"), 9);
-        assert_eq!(shell.execute_line("@print internal"), 0);
-        assert_eq!(shell.execute_line("@print internal > print.txt"), 0);
+        assert_eq!(shell.execute_line("print"), 9);
+        assert_eq!(shell.execute_line("@print"), 1);
+        assert_eq!(shell.execute_line("@println"), 1);
+        assert_eq!(shell.execute_line("@pwd > pwd.txt"), 0);
         assert_eq!(
-            std::fs::read(directory.0.join("print.txt")).unwrap(),
-            b"internal"
+            std::fs::read(directory.0.join("pwd.txt")).unwrap(),
+            format!("{}\n", directory.0.display()).as_bytes()
         );
         shell.aliases.insert("shortcut".into(), "cat".into());
         assert_eq!(shell.execute_line(&format!("shortcut {file}")), 0);
@@ -2738,7 +2767,7 @@ mod tests {
         shell.prompt = "{user}> ".into();
         shell.history.enabled = false;
         shell.history.limit = 42;
-        std::fs::write(&shell.startup_path, "@PRINT 1").unwrap();
+        std::fs::write(&shell.startup_path, "print(1)").unwrap();
 
         let output = config_output(&mut shell, &[]);
         assert!(output.contains(&format!("Version: {}", env!("CARGO_PKG_VERSION"))));
@@ -2861,25 +2890,20 @@ mod tests {
         let directory = TestDirectory::new();
         let mut shell = test_shell(&directory);
         let mut output = Vec::new();
-        let status = shell.pipeline_builtin(
-            &["println".into(), "hello ".into(), "world".into()],
-            &mut output,
-        );
+        let status = shell.pipeline_builtin(&["pwd".into()], &mut output);
         assert_eq!(status, 0);
-        assert_eq!(output, b"hello world\n");
-        assert_eq!(shell.execute_line("@print 'hello ' world > output.txt"), 0);
-        assert_eq!(shell.execute_line("@println '!' >> output.txt"), 0);
+        let expected = format!("{}\n", directory.0.display());
+        assert_eq!(output, expected.as_bytes());
+        assert_eq!(shell.execute_line("@pwd > output.txt"), 0);
+        assert_eq!(shell.execute_line("@pwd >> output.txt"), 0);
         assert_eq!(
             std::fs::read(directory.0.join("output.txt")).unwrap(),
-            b"hello world!\n"
+            expected.repeat(2).as_bytes()
         );
-        assert_eq!(
-            shell.execute_line("@println source | @println result > pipeline.txt"),
-            0
-        );
+        assert_eq!(shell.execute_line("@pwd | @pwd > pipeline.txt"), 0);
         assert_eq!(
             std::fs::read(directory.0.join("pipeline.txt")).unwrap(),
-            b"result\n"
+            expected.as_bytes()
         );
     }
 
@@ -2900,13 +2924,7 @@ mod tests {
         let directory = TestDirectory::new();
         let mut shell = test_shell(&directory);
         let mut writer = FailingWriter(0);
-        assert_eq!(
-            shell.pipeline_builtin(
-                &["print".into(), "first".into(), "second".into()],
-                &mut writer
-            ),
-            1
-        );
+        assert_eq!(shell.pipeline_builtin(&["pwd".into()], &mut writer), 1);
         assert_eq!(writer.0, 1);
     }
 
@@ -3440,8 +3458,8 @@ mod tests {
         terminal.expect("Ctrl+C to exit");
         terminal.send(b"\x03");
         terminal.expect("RASH-PTY>");
-        terminal.send(b"@println clock-stopped\r");
-        terminal.expect("clock-stopped");
+        terminal.send(b"@alias clock-stopped=ok; @alias\r");
+        terminal.expect("clock-stopped=ok");
         terminal.expect("RASH-PTY>");
         terminal.send(b"\x04");
         terminal.expect("test result: ok.");
@@ -3454,20 +3472,22 @@ mod tests {
         let directory = TestDirectory::new();
         let mut terminal = TestPty::new(&directory);
         terminal.expect("RASH-PTY>");
-        terminal.send(b"@watch -n 0.1 @println RASH_WATCH_TICK\r");
-        terminal.expect("RASH_WATCH_TICK");
-        terminal.expect("RASH_WATCH_TICK");
-        terminal.expect("RASH_WATCH_TICK");
+        terminal.send(b"@alias rash_watch_tick=ok\r");
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"@watch -n 0.1 @alias\r");
+        terminal.expect("rash_watch_tick=ok");
+        terminal.expect("rash_watch_tick=ok");
+        terminal.expect("rash_watch_tick=ok");
         terminal.send(b"\x03");
         terminal.expect("RASH-PTY>");
-        terminal.send(b"@watch -n 0.1 '@println CHAIN_A; @println CHAIN_B'\r");
-        terminal.expect("CHAIN_B");
-        terminal.expect("CHAIN_B");
-        terminal.expect("CHAIN_B");
+        terminal.send(b"@watch -n 0.1 '@alias chain_a=1; @alias'\r");
+        terminal.expect("chain_a=1");
+        terminal.expect("chain_a=1");
+        terminal.expect("chain_a=1");
         terminal.send(b"\x03");
         terminal.expect("RASH-PTY>");
-        terminal.send(b"@println watch-stopped\r");
-        terminal.expect("watch-stopped");
+        terminal.send(b"@alias watch-stopped=ok; @alias\r");
+        terminal.expect("watch-stopped=ok");
         terminal.expect("RASH-PTY>");
         terminal.send(b"\x04");
         terminal.expect("test result: ok.");

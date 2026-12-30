@@ -10,9 +10,11 @@ beginning with `@`. Existing shell commands, aliases, startup scripts and saved
 history using unprefixed built-ins must be updated.
 
 Lua scripts can be entered with or without `.lua`. For a bare command name,
-RASH searches the current directory first, then directories on `PATH`, before
-trying BusyBox or external commands. Explicit paths search only the specified
-directory. A Lua script that starts and fails is not retried as another command.
+RASH searches the current directory first, then the optional `[shell].lua_dir`,
+then directories on `PATH`, before trying BusyBox or external commands.
+Set `lua_dir` to a non-empty folder path in `config.toml`; a relative path is
+relative to the configuration directory. Explicit paths and `@run` do not search
+this folder. A Lua script that starts and fails is not retried as another command.
 External programs are searched for on `PATH` and inherit the environment. If
 starting a command fails because it was not found on Windows, RASH searches the
 current directory and `PATH` with `.bat`, `.cmd`, `.com`, then `.exe` appended,
@@ -39,13 +41,11 @@ pattern matches nothing, it is passed through unchanged.
 | --- | --- |
 | `@CD [PATH]` | Change directory; no path selects the home directory. |
 | `@PWD` | Print current directory. |
-| `@PRINT TEXT...` | Concatenate arguments without a separator or trailing newline; flush immediately. |
-| `@PRINTLN TEXT...` | Concatenate arguments without a separator, followed by a newline; flush immediately. |
 | `@SET [NAME=VALUE]` | Set a session environment variable, or list variables with no arguments. |
 | `@UNSET NAME...` | Remove environment variables. |
 | `@ENV` | List environment variables. |
 | `@CONFIG [SETTING]` | Show config paths, authors, and active shell/runtime settings; optionally select one setting. |
-| `@STATUS` | Show process and application details, Lua runtime information, and sampled resident code/data memory. |
+| `@STATUS` | Show process, application, build and Lua runtime information, and sampled resident code/data memory. |
 | `@RUN FILE[.lua] [ARGS...]` | Execute a Lua script and pass optional arguments in `arg`. `.lua` is added when no file has the exact name. |
 | `@HISTORY [search|prefix|fuzzy QUERY]` | Display/search stored commands with numeric event IDs. |
 | `@HISTORY off/on/clear/import/export` | Control or transfer history. |
@@ -61,6 +61,12 @@ pattern matches nothing, it is passed through unchanged.
 `CAT`, `CLEAR`, `COPY`, `DELETE`, `DIR`, `ECHO`, `LS`, `MKDIR`, `MOVE`, `RENAME`,
 `RMDIR`, `TYPE`, and `WHICH` are not RASH built-ins; they resolve to BusyBox applets
 or external executables when available.
+
+`@STATUS` reports the Rust compiler version and target recorded at build time.
+Its linker driver is determined by a build-time rustc probe using Cargo's target,
+configured linker and Rust flags. It is not necessarily the downstream linker
+invoked by a driver such as GCC, and final-invocation overrides or compiler
+wrappers may differ from the probe. If the probe fails, it reports unavailable.
 
 Use `@SET NAME="value with spaces"` for values containing spaces. `@SET NAME=`
 sets an empty value. Changes apply to the current RASH process and commands it
@@ -85,7 +91,7 @@ processes outside the current shell's jobs.
 after each run, even if the command fails. Fractional seconds are accepted.
 Press Ctrl+C to stop. It runs commands in the current shell, so their state
 changes persist; `@exit` exits the shell. Pass a whole quoted command to repeat
-a pipeline or chain, for example `@watch -n 1 '@println hello | findstr hello'`.
+a pipeline or chain, for example `@watch -n 1 '@pwd; @status'`.
 To run a single executable whose path contains spaces, quote the path within
 that command string, for example `@watch '"my program.exe"'`. Nested watches
 are not supported. The watch itself cannot be a pipeline stage or use output
