@@ -229,13 +229,19 @@ style file manager. It requires BusyBox and an interactive terminal.
 | Up, Down, PageUp, PageDown, Home, End | Move the cursor |
 | Enter, Backspace | Open a directory, go to the parent |
 | g | Go to a path or drive, such as `D:` |
+| F1 | Choose the active panel's sort order |
 | F3 | View the file or list the directory |
 | F4 | Edit the file |
 | F5, F6 | Copy or move to the other panel's directory |
 | F7, F8 | Create a directory, delete |
 | F10 or q | Quit |
 
-The digits 3 to 8 and 0 also work where a terminal reserves function keys.
+After F1, press `n` (name), `e` (extension), `s` (size), `t` (modify time) or
+`u` (unsorted). The capital letter gives the reverse order, `r` reverses the
+current order, and Esc cancels. Directories are listed first except when
+unsorted.
+
+The digits 1, 3 to 8 and 0 also work where a terminal reserves function keys.
 Choose an editor with `--editor COMMAND` or the `MC_EDITOR` environment
 variable (for example `@set MC_EDITOR="code --wait"`); the default is BusyBox
 `vi`. On Windows, BusyBox operations on non-ASCII paths are refused because

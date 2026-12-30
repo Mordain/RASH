@@ -77,18 +77,47 @@ local function select_name(panel, name)
     end
 end
 
+local SORT_KEYS = { n = "name", e = "extension", s = "size", t = "time", u = "unsorted" }
+
+local function extension(name)
+    return (name:match("^.+%.([^.]*)$") or ""):lower()
+end
+
+-- Directories stay first except in unsorted order, which is the system's own.
+local function sort_entries(entries, order, reverse)
+    if order == "unsorted" then
+        if reverse then
+            for i = 1, #entries // 2 do
+                entries[i], entries[#entries - i + 1] = entries[#entries - i + 1], entries[i]
+            end
+        end
+        return
+    end
+    table.sort(entries, function(a, b)
+        if a.dir ~= b.dir then return a.dir end
+        if reverse then a, b = b, a end
+        local left, right
+        if order == "time" then
+            left, right = a.mtime or 0, b.mtime or 0
+        elseif order == "size" and not a.dir then
+            left, right = a.size, b.size
+        elseif order == "extension" and not a.dir then
+            left, right = extension(a.name), extension(b.name)
+        end
+        if left ~= right then return left < right end
+        left, right = a.name:lower(), b.name:lower()
+        if left ~= right then return left < right end
+        return a.name < b.name
+    end)
+end
+
 local function load(panel, path, select)
     local ok, absolute, entries = pcall(rash.read_dir, path)
     if not ok then
         message = tostring(absolute):match("cannot read [^\n]*") or tostring(absolute)
         return false
     end
-    table.sort(entries, function(a, b)
-        if a.dir ~= b.dir then return a.dir end
-        local left, right = a.name:lower(), b.name:lower()
-        if left ~= right then return left < right end
-        return a.name < b.name
-    end)
+    sort_entries(entries, panel.sort, panel.reverse)
     if parent_of(absolute) then
         table.insert(entries, 1, { name = "..", dir = true, size = 0 })
     end
@@ -182,7 +211,11 @@ local function draw()
             out[#out + 1] = PANEL .. "|" .. style .. line .. PANEL .. "|"
         end
         at(rows + 2, column)
-        out[#out + 1] = PANEL .. "+" .. string.rep("-", inner) .. "+"
+        local label = ""
+        if panel.sort ~= "name" or panel.reverse then
+            label = "- " .. panel.sort .. (panel.reverse and " reversed " or " ")
+        end
+        out[#out + 1] = PANEL .. "+" .. label:sub(1, inner) .. string.rep("-", inner - #label) .. "+"
         column = column + widths[side]
     end
 
@@ -191,7 +224,7 @@ local function draw()
     at(height - 1, 1)
     out[#out + 1] = NORMAL .. fit("Tab panel  Enter open  Backspace up  g go to  q quit", width)
     at(height, 1)
-    out[#out + 1] = BAR .. fit(" F3 View  F4 Edit  F5 Copy  F6 Move  F7 Mkdir  F8 Delete  F10 Quit", width - 1)
+    out[#out + 1] = BAR .. fit(" F1 Sort  F3 View  F4 Edit  F5 Copy  F6 Move  F7 Mkdir  F8 Delete  F10 Quit", width - 1)
         .. NORMAL
     rash.write(table.concat(out))
 end
@@ -223,6 +256,23 @@ local function confirm(question)
     local key
     repeat key = rash.read_key() until key ~= "resize"
     return key:lower() == "y"
+end
+
+local function choose_sort()
+    status_line("Sort: n)ame e)xt s)ize t)ime u)nsorted r)everse, Shift=reversed, Esc cancel")
+    local key
+    repeat key = rash.read_key() until key ~= "resize"
+    local panel = panels[active]
+    local order = #key == 1 and SORT_KEYS[key:lower()]
+    if order then
+        panel.sort, panel.reverse = order, key ~= key:lower()
+    elseif key == "r" or key == "R" then
+        panel.reverse = not panel.reverse
+    else
+        return
+    end
+    local current = panel.entries[panel.cursor]
+    load(panel, panel.path, current and current.name)
 end
 
 local function pause()
@@ -683,7 +733,7 @@ end
 
 local function main()
     for side = 1, 2 do
-        panels[side] = { entries = {}, cursor = 1, top = 1 }
+        panels[side] = { entries = {}, cursor = 1, top = 1, sort = "name", reverse = false }
         local start = directories[side] or directories[1] or "."
         if not load(panels[side], start) then error(message, 0) end
     end
@@ -722,6 +772,8 @@ local function main()
                 local absolute = path:match("^[\\/]") or (windows and path:match("^%a:"))
                 load(panel, absolute and path or join(panel.path, path))
             end
+        elseif key == "f1" or key == "1" then
+            choose_sort()
         elseif key == "f3" or key == "3" then
             view()
         elseif key == "f4" or key == "4" then

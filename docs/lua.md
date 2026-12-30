@@ -35,7 +35,8 @@ other process and scripting details.
   `modified`, and `attributes`.
 - `rash.which(command)`: find an executable on PATH or return `nil`.
 - `rash.read_dir(directory)`: return the directory's absolute path and an array
-  of its files and subdirectories, each with `name`, `dir`, `link`, and `size`.
+  of its files and subdirectories, each with `name`, `dir`, `link`, `size`, and
+  `mtime` (seconds since the Unix epoch, or 0 if unavailable).
 - `rash.read_key()`: wait for one key in a terminal. Returns the typed
   character, `ctrl-x`, `resize` (Windows only), or a key name: `up`, `down`,
   `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`,

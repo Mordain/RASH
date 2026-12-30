@@ -577,6 +577,49 @@ fn file_manager_views_files_safely() {
 
 #[cfg(any(unix, windows))]
 #[test]
+fn file_manager_sorts_the_active_panel() {
+    if !busybox_available() {
+        return;
+    }
+    let directory = TestDirectory::new();
+    let files = directory.0.join("files");
+    std::fs::create_dir(&files).unwrap();
+    for (name, marker, size, time) in [
+        ("a.ccc", "marker-a", 200, 3000),
+        ("b.aaa", "marker-b", 300, 1000),
+        ("c.bbb", "marker-c", 100, 2000),
+    ] {
+        let path = files.join(name);
+        std::fs::write(&path, format!("{marker:<size$}")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(time))
+            .unwrap();
+    }
+
+    let manager = FileManager::start(&directory, &[&files]);
+    manager.expect("", &["Quit"]);
+    for (order, first) in [
+        ("N", "marker-c"),
+        ("e", "marker-b"),
+        ("E", "marker-a"),
+        ("s", "marker-c"),
+        ("S", "marker-b"),
+        ("T", "marker-a"),
+        ("r", "marker-b"),
+        ("n", "marker-a"),
+    ] {
+        manager.expect("\x1bOP", &["Sort:"]);
+        manager.expect(&format!("{order}\x1b[H\x1b[B\x1bOR"), &[first]);
+        manager.expect("q", &["Quit"]);
+    }
+    manager.quit();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
 fn file_manager_edits_copies_moves_creates_and_deletes() {
     if !busybox_available() {
         return;

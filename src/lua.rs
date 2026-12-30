@@ -220,6 +220,12 @@ fn read_dir(lua: &Lua, directory: String) -> mlua::Result<(String, mlua::Table)>
         item.set("name", entry.file_name().to_string_lossy().as_ref())?;
         item.set("dir", metadata.as_ref().is_some_and(|data| data.is_dir()))?;
         item.set("link", link)?;
+        let mtime = metadata
+            .as_ref()
+            .and_then(|data| data.modified().ok())
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0.0, |age| age.as_secs_f64());
+        item.set("mtime", mtime)?;
         item.set("size", metadata.map_or(0, |data| data.len()))?;
         entries.push(item)?;
     }
