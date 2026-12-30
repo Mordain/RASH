@@ -1,5 +1,5 @@
 -- A small Midnight Commander style two-panel file manager.
--- Usage: mc.lua [--editor COMMAND] [LEFT_DIR [RIGHT_DIR]]
+-- Usage: mc.lua [--editor COMMAND] [LEFT_DIR [RIGHT_DIR]] [-h|--help]
 --
 -- The editor is --editor, else the MC_EDITOR environment variable, else
 -- BusyBox vi. File operations use BusyBox cp, mv, mkdir and rm.
@@ -7,15 +7,33 @@
 local windows = package.config:sub(1, 1) == "\\"
 local separator = windows and "\\" or "/"
 
-if not (rash.read_key and rash.read_dir and rash.write) then
-    io.stderr:write("mc: this RASH build is too old; rebuild it with cargo build --release\n")
-    os.exit(1)
-end
-
-local busybox = rash.which("busybox")
-if not busybox then
-    io.stderr:write("mc: BusyBox was not found on PATH\n")
-    os.exit(1)
+local function print_help()
+    print("Usage: mc.lua [--editor COMMAND] [LEFT_DIR [RIGHT_DIR]]")
+    print("Two-panel file manager; requires BusyBox and an interactive terminal.")
+    print("")
+    print("Options:")
+    print("  -h, --help        Show this help and exit")
+    print("  --editor COMMAND  Editor command (default: MC_EDITOR or BusyBox vi)")
+    print("")
+    print("Both panels start in the current directory unless directories are given.")
+    print("If only LEFT_DIR is given, both panels start there.")
+    print("")
+    print("Keys:")
+    print("  Tab                  Switch panels")
+    print("  Arrows, PgUp/PgDn    Move selection; Home/End jump to first/last")
+    print("  Enter, Backspace     Open directory, go to parent")
+    print("  g                    Go to a path")
+    print("  F1                   Sort by name, extension, size, time or unsorted")
+    print("                       n/e/s/t/u select; uppercase or r reverses")
+    print("  F3, F4               View, edit")
+    print("                       Viewer: arrows/PgUp/PgDn scroll, x toggles hex")
+    print("  F5, F6               Copy, move to the other panel")
+    print("  Shift-F6             Rename in the current directory")
+    print("  F7, F8               Create directory, delete")
+    print("  F10, q, Ctrl+C       Quit")
+    print("  Digits 1, 3-8, 0 also select the corresponding function keys.")
+    print("  In prompts, Left/Right and Home/End move; Backspace/Delete edit.")
+    print("  Ctrl+U clears the input and Esc cancels.")
 end
 
 local editor = os.getenv("MC_EDITOR")
@@ -29,10 +47,24 @@ while index <= #arg do
             os.exit(1)
         end
         index = index + 2
+    elseif arg[index] == "-h" or arg[index] == "--help" then
+        print_help()
+        return
     else
         directories[#directories + 1] = arg[index]
         index = index + 1
     end
+end
+
+if not (rash.read_key and rash.read_dir and rash.write) then
+    io.stderr:write("mc: this RASH build is too old; rebuild it with cargo build --release\n")
+    os.exit(1)
+end
+
+local busybox = rash.which("busybox")
+if not busybox then
+    io.stderr:write("mc: BusyBox was not found on PATH\n")
+    os.exit(1)
 end
 
 if not rash.terminal_size() then
@@ -222,7 +254,7 @@ local function draw()
     at(height - 2, 1)
     out[#out + 1] = NORMAL .. fit(message, width)
     at(height - 1, 1)
-    out[#out + 1] = NORMAL .. fit("Tab panel  Enter open  Backspace up  g go to  q quit", width)
+    out[#out + 1] = NORMAL .. fit("Tab panel  Enter open  Backspace up  g go to  Shift-F6 rename  q quit", width)
     at(height, 1)
     out[#out + 1] = BAR .. fit(" F1 Sort  F3 View  F4 Edit  F5 Copy  F6 Move  F7 Mkdir  F8 Delete  F10 Quit", width - 1)
         .. NORMAL
@@ -237,16 +269,42 @@ end
 -- Reads a line on the status row; returns nil when cancelled.
 local function prompt(label, initial)
     local text = initial or ""
+    local cursor, first = utf8.len(text), 0
+    local function byte_at(position)
+        return utf8.offset(text, position + 1) or #text + 1
+    end
     while true do
-        status_line(label .. text .. "_")
+        local length = utf8.len(text)
+        local width = screen_size()
+        local available = math.max(1, width - utf8.len(label))
+        first = math.max(0, math.min(first, cursor))
+        first = math.max(first, cursor - available + 1)
+        first = math.min(first, math.max(0, length - available + 1))
+        local cursor_byte = byte_at(cursor)
+        local last = math.min(length, first + available - 1)
+        status_line(label .. text:sub(byte_at(first), cursor_byte - 1)
+            .. "_" .. text:sub(cursor_byte, byte_at(last) - 1))
         local key = rash.read_key()
         if key == "enter" then return text end
         if key == "escape" or key == "ctrl-c" then return nil end
-        if key == "backspace" then
-            local last = utf8.offset(text, -1)
-            if last then text = text:sub(1, last - 1) end
+        if key == "ctrl-u" then
+            text, cursor = "", 0
+        elseif key == "left" then
+            cursor = math.max(0, cursor - 1)
+        elseif key == "right" then
+            cursor = math.min(length, cursor + 1)
+        elseif key == "home" then
+            cursor = 0
+        elseif key == "end" then
+            cursor = length
+        elseif key == "backspace" and cursor > 0 then
+            text = text:sub(1, byte_at(cursor - 1) - 1) .. text:sub(cursor_byte)
+            cursor = cursor - 1
+        elseif key == "delete" and cursor < length then
+            text = text:sub(1, cursor_byte - 1) .. text:sub(byte_at(cursor + 1))
         elseif utf8.len(key) == 1 then
-            text = text .. key
+            text = text:sub(1, cursor_byte - 1) .. key .. text:sub(cursor_byte)
+            cursor = cursor + 1
         end
     end
 end
@@ -363,6 +421,64 @@ local function transfer(verb, arguments)
         message = verb .. " complete: " .. entry.name
     end
     reload()
+end
+
+local function rename()
+    local entry, source = selected()
+    if not entry then return end
+    local panel = panels[active]
+    local name = prompt("Rename to: ", entry.name)
+    if not name or name == "" or name == entry.name then return end
+    if name == "." or name == ".." or name:find("/", 1, true)
+        or (windows and (name:find("\\", 1, true) or name:find(":", 1, true))) then
+        message = "Enter a name in the current directory"
+        return
+    end
+    local destination = join(panel.path, name)
+    if unsafe_for_busybox({ source, destination }) then return end
+
+    local ok, _, entries = pcall(rash.read_dir, panel.path)
+    if not ok then
+        message = "Cannot read the current directory"
+        return
+    end
+    local existing
+    for _, other in ipairs(entries) do
+        if other.name == name then
+            existing = other
+            break
+        elseif windows and not existing and other.name:lower() == name:lower() then
+            existing = other
+        end
+    end
+    local case_only = windows and existing and existing.name == entry.name
+        and entry.name:lower() == name:lower()
+    local force = case_only
+    if existing and not case_only then
+        if existing.dir or entry.dir or existing.link or entry.link then
+            message = "Cannot overwrite: directory or link involved"
+            return
+        end
+        if not confirm("OVERWRITE " .. name .. "?") then return end
+        force = true
+    end
+
+    local renamed = run_busybox("Rename " .. entry.name, {
+        "mv", force and "-fT" or "-nT", "--", source, destination,
+    })
+    reload()
+    if not renamed then return end
+    local source_exists, destination_exists = false, false
+    for _, other in ipairs(panel.entries) do
+        if other.name == entry.name then source_exists = true end
+        if other.name == name then destination_exists = true end
+    end
+    if (source_exists and not case_only) or not destination_exists then
+        message = "Rename failed: destination exists or file changed"
+        return
+    end
+    select_name(panel, name)
+    message = "Renamed: " .. name
 end
 
 local function make_directory()
@@ -782,6 +898,8 @@ local function main()
             transfer("Copy", { "cp", "-r", "-f", "--" })
         elseif key == "f6" or key == "6" then
             transfer("Move", { "mv", "-f", "--" })
+        elseif key == "shift-f6" then
+            rename()
         elseif key == "f7" or key == "7" then
             make_directory()
         elseif key == "f8" or key == "8" or key == "delete" then

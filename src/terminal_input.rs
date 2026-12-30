@@ -11,13 +11,14 @@ fn require_terminal() -> io::Result<()> {
 }
 
 /// Blocks until a key is pressed. Returns a printable character, a key name
-/// such as `up` or `f5`, `ctrl-x`, or `resize`.
+/// such as `up`, `f5`, `shift-f6`, `ctrl-x`, or `resize`.
 #[cfg(windows)]
 pub(crate) fn read_key() -> io::Result<String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Console::{
         GetConsoleMode, ReadConsoleInputW, SetConsoleMode, ENABLE_PROCESSED_INPUT,
-        ENABLE_WINDOW_INPUT, INPUT_RECORD, KEY_EVENT, WINDOW_BUFFER_SIZE_EVENT,
+        ENABLE_WINDOW_INPUT, INPUT_RECORD, KEY_EVENT, LEFT_ALT_PRESSED, LEFT_CTRL_PRESSED,
+        RIGHT_ALT_PRESSED, RIGHT_CTRL_PRESSED, SHIFT_PRESSED, WINDOW_BUFFER_SIZE_EVENT,
     };
 
     require_terminal()?;
@@ -66,7 +67,15 @@ pub(crate) fn read_key() -> io::Result<String> {
             0x28 => "down",
             0x2d => "insert",
             0x2e => "delete",
-            code @ 0x70..=0x7b => break Ok(format!("f{}", code - 0x6f)),
+            code @ 0x70..=0x7b => {
+                let modifiers = key.dwControlKeyState
+                    & (SHIFT_PRESSED
+                        | LEFT_ALT_PRESSED
+                        | RIGHT_ALT_PRESSED
+                        | LEFT_CTRL_PRESSED
+                        | RIGHT_CTRL_PRESSED);
+                break Ok(function_key_name(code, modifiers == SHIFT_PRESSED));
+            }
             _ => "",
         };
         if !name.is_empty() {
@@ -89,6 +98,15 @@ pub(crate) fn read_key() -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     result
+}
+
+#[cfg(any(windows, test))]
+fn function_key_name(code: u16, shifted: bool) -> String {
+    if code == 0x75 && shifted {
+        "shift-f6".into()
+    } else {
+        format!("f{}", code - 0x6f)
+    }
 }
 
 #[cfg(unix)]
@@ -153,32 +171,7 @@ fn read_unix_key() -> io::Result<String> {
                     break;
                 }
             }
-            match sequence.as_str() {
-                "[A" | "OA" => "up",
-                "[B" | "OB" => "down",
-                "[C" | "OC" => "right",
-                "[D" | "OD" => "left",
-                "[H" | "OH" | "[1~" => "home",
-                "[F" | "OF" | "[4~" => "end",
-                "[2~" => "insert",
-                "[3~" => "delete",
-                "[5~" => "pageup",
-                "[6~" => "pagedown",
-                "OP" | "[11~" => "f1",
-                "OQ" | "[12~" => "f2",
-                "OR" | "[13~" => "f3",
-                "OS" | "[14~" => "f4",
-                "[15~" => "f5",
-                "[17~" => "f6",
-                "[18~" => "f7",
-                "[19~" => "f8",
-                "[20~" => "f9",
-                "[21~" => "f10",
-                "[23~" => "f11",
-                "[24~" => "f12",
-                _ => "escape",
-            }
-            .into()
+            escape_key(&sequence).into()
         }
         _ => {
             let mut bytes = vec![first];
@@ -194,6 +187,51 @@ fn read_unix_key() -> io::Result<String> {
             String::from_utf8_lossy(&bytes).into_owned()
         }
     })
+}
+
+#[cfg(any(unix, test))]
+fn escape_key(sequence: &str) -> &'static str {
+    match sequence {
+        "[A" | "OA" => "up",
+        "[B" | "OB" => "down",
+        "[C" | "OC" => "right",
+        "[D" | "OD" => "left",
+        "[H" | "OH" | "[1~" => "home",
+        "[F" | "OF" | "[4~" => "end",
+        "[2~" => "insert",
+        "[3~" => "delete",
+        "[5~" => "pageup",
+        "[6~" => "pagedown",
+        "OP" | "[11~" => "f1",
+        "OQ" | "[12~" => "f2",
+        "OR" | "[13~" => "f3",
+        "OS" | "[14~" => "f4",
+        "[15~" => "f5",
+        "[17~" => "f6",
+        "[17;2~" => "shift-f6",
+        "[18~" => "f7",
+        "[19~" => "f8",
+        "[20~" => "f9",
+        "[21~" => "f10",
+        "[23~" => "f11",
+        "[24~" => "f12",
+        _ => "escape",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{escape_key, function_key_name};
+
+    #[test]
+    fn shifted_f6_is_distinct_from_unmodified_f6() {
+        assert_eq!(function_key_name(0x75, true), "shift-f6");
+        assert_eq!(function_key_name(0x75, false), "f6");
+        assert_eq!(function_key_name(0x74, true), "f5");
+        assert_eq!(escape_key("[17;2~"), "shift-f6");
+        assert_eq!(escape_key("[17~"), "f6");
+        assert_eq!(escape_key("[17;3~"), "escape");
+    }
 }
 
 #[cfg(not(any(unix, windows)))]

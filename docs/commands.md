@@ -10,11 +10,13 @@ beginning with `@`. Existing shell commands, aliases, startup scripts and saved
 history using unprefixed built-ins must be updated.
 
 Lua scripts can be entered with or without `.lua`. For a bare command name,
-RASH searches the current directory first, then the optional `[shell].lua_dir`,
+RASH searches the current directory first, then `[shell].lua_dir`,
 then directories on `PATH`, before trying BusyBox or external commands.
-Set `lua_dir` to a non-empty folder path in `config.toml`; a relative path is
-relative to the configuration directory. Explicit paths and `@run` do not search
-this folder. A Lua script that starts and fails is not retried as another command.
+By default the Lua directory is `../../examples` relative to the executable's
+directory. Set `lua_dir` to a non-empty folder path in `config.toml` to override
+it; a relative setting is relative to the configuration directory. Explicit
+paths and `@run` do not search this folder. A Lua script that starts and fails is
+not retried as another command.
 External programs are searched for on `PATH` and inherit the environment. If
 starting a command fails because it was not found on Windows, RASH searches the
 current directory and `PATH` with `.bat`, `.cmd`, `.com`, then `.exe` appended,

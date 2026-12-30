@@ -36,14 +36,17 @@ rash
 rash script.lua arg1 arg2
 rash -c "echo hello"
 rash -l 'print("hello")'
+rash -i
+rash --lua-repl
 rash --check script.lua
 rash --version
 ```
 
 `-l` executes Lua source; `-c` executes a shell command. Explicit script paths
 are interpreted as Lua regardless of extension, except `.bas` files, which
-are rejected. Each Lua invocation has a fresh Lua state. `--check` compiles
-a Lua script without running it.
+are rejected. Each script or `-l` invocation has a fresh Lua state.
+`-i` or `--lua-repl` starts a separate interactive process that retains Lua globals
+until it exits. `--check` compiles a Lua script without running it.
 
 ## Shebang scripts
 
@@ -84,6 +87,11 @@ its status. `rash.exec(program, arguments)` runs an external program directly
 with a Lua array of arguments, inherits the standard streams, and returns its
 status. See [docs/lua.md](docs/lua.md) for the Lua API and examples.
 
+Run `rash -i` or `rash --lua-repl` for an interactive Lua prompt. Expressions print their
+results, and incomplete input continues on the next line. Ctrl+C cancels input
+or interrupts Lua; Ctrl+D exits. Changes made through `rash.run()` stay in the
+REPL process and do not change the parent shell.
+
 ## Shell basics
 
 The interactive shell and `-c` share command parsing and dispatch:
@@ -104,8 +112,9 @@ Press **Ctrl+C** to interrupt the current command or cancel the current input;
 the interactive shell returns to its prompt instead of exiting. Ctrl+D exits the REPL.
 
 Press **Tab** to cycle through matching built-ins, aliases, BusyBox applets,
-executables on `PATH`, local `.lua` scripts, and filesystem paths. `$NAME`
-completes environment variables. On Windows, completed ordinary paths
+executables on `PATH`, local and `lua_dir` `.lua` scripts, and filesystem paths. `$NAME`
+completes environment variables. Lua-directory matches are offered before PATH
+commands. On Windows, completed ordinary paths
 use `/` separators to avoid escaped backslashes. Use the **Up** and **Down**
 arrow keys to browse persisted command history and
 press Enter to run the recalled command. `@history` displays entries oldest
@@ -180,9 +189,10 @@ external commands, after aliases, prefixed built-ins, and Lua scripts.
 Set `shell.busybox` to a binary path
 to use a different BusyBox executable, or to `false` to disable this behavior.
 Set `shell.lua_dir` to a folder to search for Lua commands after the current
-directory and before `PATH`. Relative paths are relative to the configuration
-directory; omit the setting to disable this search. It does not affect explicit
-paths or `@run`. Run `@config shell` to see the configured folder.
+directory and before `PATH`. By default this is `../../examples` relative to the
+executable's directory. An explicit setting overrides the default; relative
+settings are relative to the configuration directory. This does not affect
+explicit paths or `@run`. Run `@config shell` to see the effective folder.
 
 Example:
 
@@ -232,6 +242,7 @@ it prints one clock frame at a default size.
 
 Run `@run examples/mc.lua [LEFT_DIR [RIGHT_DIR]]` for a Midnight Commander
 style file manager. It requires BusyBox and an interactive terminal.
+Use `@run examples/mc.lua --help` (or `-h`) to display its options and keys.
 
 | Key | Action |
 | --- | --- |
@@ -243,6 +254,7 @@ style file manager. It requires BusyBox and an interactive terminal.
 | F3 | View the file or list the directory |
 | F4 | Edit the file |
 | F5, F6 | Copy or move to the other panel's directory |
+| Shift-F6 | Rename the selected item in its directory |
 | F7, F8 | Create a directory, delete |
 | F10 or q | Quit |
 
@@ -256,6 +268,10 @@ Choose an editor with `--editor COMMAND` or the `MC_EDITOR` environment
 variable (for example `@set MC_EDITOR="code --wait"`); the default is BusyBox
 `vi`. On Windows, BusyBox operations on non-ASCII paths are refused because
 BusyBox can act on the wrong files.
+For renaming, edit the prefilled name with Left/Right, Home/End and
+Backspace/Delete; Ctrl+U clears it and Esc cancels.
+Existing files require overwrite confirmation; directories and links are not
+overwritten.
 
 The F3 viewer picks a converter from the file's content and extension. BusyBox
 covers text, hex, ZIP-based files (including Office and EPUB), tar and

@@ -5,11 +5,30 @@ RASH embeds Lua 5.4. Run `rash script.lua [ARGS...]`, enter
 `rash -l 'print("hello")'`. `rash --check script.lua` checks syntax without
 executing the script. UTF-8 BOMs and first-line shebangs are accepted.
 
-Each invocation creates a fresh Lua state. `arg[0]` is the script path and
-`arg[1]`, `arg[2]`, and so on are its arguments. For `-l`, `arg[0]` is
+Each script or `-l` invocation creates a fresh Lua state. `arg[0]` is the
+script path and `arg[1]`, `arg[2]`, and so on are its arguments. For `-l`, `arg[0]` is
 `<command>`. Lua uses 1-based array conventions and is case-sensitive.
 `os.exit(status)` exits the script without terminating an interactive shell.
 Lua runtime errors and syntax errors return a nonzero status.
+
+## Interactive Lua
+
+Run `rash -i` or `rash --lua-repl` to start a separate process with a persistent Lua state
+and the same `rash` APIs. Globals survive between entries; a `local` belongs
+only to the chunk where it is declared. `arg[0]` is `<repl>`.
+
+Expressions display their results using Lua's `print`; prefixing an expression
+with `=` is also supported. Incomplete statements or expressions continue at
+the `...>` prompt. Syntax and runtime errors are reported without ending the
+session. Ctrl+C cancels the current input or interrupts running Lua; Ctrl+D
+exits. `os.exit(status)` exits the REPL process with that status.
+
+`rash.run()` changes the REPL process's shell state, not the parent shell's.
+The process inherits the current directory and environment and loads its
+configuration, but not the parent shell's runtime aliases. As with `-l`,
+it does not run `startup.lua`.
+When the REPL is launched from a different RASH executable's interactive
+shell, Ctrl+C during evaluation may instead return to that parent shell.
 
 Lua scripts are not sandboxed: standard file and process APIs run with the
 current user's permissions. Native C module loading is disabled by the
@@ -40,7 +59,7 @@ other process and scripting details.
 - `rash.read_key()`: wait for one key in a terminal. Returns the typed
   character, `ctrl-x`, `resize` (Windows only), or a key name: `up`, `down`,
   `left`, `right`, `home`, `end`, `pageup`, `pagedown`, `insert`, `delete`,
-  `backspace`, `tab`, `enter`, `escape`, or `f1` to `f12`.
+  `backspace`, `tab`, `enter`, `escape`, `f1` to `f12`, or `shift-f6`.
 - `rash.write(text)`: write UTF-8 text to standard output and flush it.
 - `rash.spawn(command, ...)`: start a child with standard streams disconnected
   and return its PID. `rash.terminate(pid)` stops and waits for a child started

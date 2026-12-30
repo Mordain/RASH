@@ -44,6 +44,24 @@ fn rash(arguments: &[&str]) -> Output {
     rash_command(&directory).args(arguments).output().unwrap()
 }
 
+fn with_input(mut command: Command, input: &str) -> Output {
+    use std::io::Write;
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
 fn run_example(name: &str, arguments: &[&str]) -> Output {
     let directory = TestDirectory::new();
     let path = example(name);
@@ -278,6 +296,86 @@ fn cli_runs_lua_commands_and_files() {
     assert!(text(&runtime_error.stderr).contains("expected failure"));
     let explicit_exit = rash(&["-l", "os.exit(7)"]);
     assert_eq!(explicit_exit.status.code(), Some(7));
+}
+
+#[test]
+fn lua_repl_persists_globals_and_recovers_from_errors() {
+    let directory = TestDirectory::new();
+    let mut command = rash_command(&directory);
+    command.arg("-i");
+    let output = with_input(
+        command,
+        "value = 40\n\
+         value + 2\n\
+         value +\n\
+         3\n\
+         =7, 8\n\
+         function twice(x)\n\
+         return x * 2\n\
+         end\n\
+         twice(value)\n\
+         local temporary = 5\n\
+         print(temporary == nil)\n\
+         print(rash.bigint('123') + rash.bigint('1'))\n\
+         this is invalid\n\
+         error('expected repl error')\n\
+         print('recovered')\n",
+    );
+    assert_eq!(success(&output), "42\n43\n7\t8\n80\ntrue\n124\nrecovered\n");
+    assert!(text(&output.stderr).contains("expected repl error"));
+    assert!(text(&output.stderr).contains("syntax error"));
+}
+
+#[test]
+fn lua_repl_exit_and_incomplete_input_are_reported() {
+    let directory = TestDirectory::new();
+    for (input, status) in [
+        ("os.exit(7)\nprint('unreachable')\n", 7),
+        (
+            "pcall(function() os.exit(6) end)\nprint('unreachable')\n",
+            6,
+        ),
+        ("function print(...) os.exit(9) end\n1\n", 9),
+        ("os.exit(0)\n", 0),
+    ] {
+        let mut command = rash_command(&directory);
+        command.arg("--lua-repl");
+        let output = with_input(command, input);
+        assert_eq!(
+            output.status.code(),
+            Some(status),
+            "{}",
+            text(&output.stderr)
+        );
+        assert_eq!(text(&output.stdout), "");
+    }
+
+    let mut command = rash_command(&directory);
+    command.arg("--lua-repl");
+    let output = with_input(command, "function unfinished()\n");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("expected"));
+}
+
+#[test]
+fn lua_repl_shell_changes_do_not_affect_parent() {
+    let directory = TestDirectory::new();
+    let child_directory = directory.0.join("child");
+    std::fs::create_dir(&child_directory).unwrap();
+    let binary = env!("CARGO_BIN_EXE_rash").replace('\\', "/");
+    let mut command = rash_command(&directory);
+    command
+        .current_dir(&directory.0)
+        .args(["-c", &format!("\"{binary}\" --lua-repl; @pwd")]);
+    let output = with_input(
+        command,
+        "assert(rash.run('@cd child') == 0)\nrash.run('@pwd')\n",
+    );
+    let output = success(&output);
+    assert!(output.contains(&child_directory.display().to_string()));
+    assert!(output
+        .trim_end()
+        .ends_with(&directory.0.display().to_string()));
 }
 
 #[test]
@@ -604,7 +702,7 @@ fn command_chains_work_with_pipelines_redirection_and_lua() {
 }
 
 #[cfg(any(unix, windows))]
-struct FileManager {
+struct TestTerminal {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     _master: Box<dyn portable_pty::MasterPty + Send>,
     writer: std::sync::Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>,
@@ -612,20 +710,24 @@ struct FileManager {
 }
 
 #[cfg(any(unix, windows))]
-impl FileManager {
-    fn start(directory: &TestDirectory, arguments: &[&Path]) -> Self {
-        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+impl TestTerminal {
+    fn start_file_manager(directory: &TestDirectory, arguments: &[&Path]) -> Self {
+        let mut command = portable_pty::CommandBuilder::new(env!("CARGO_BIN_EXE_rash"));
+        command.arg(example("mc.lua"));
+        for argument in arguments {
+            command.arg(argument);
+        }
+        Self::start(directory, command)
+    }
+
+    fn start(directory: &TestDirectory, mut command: portable_pty::CommandBuilder) -> Self {
+        use portable_pty::{native_pty_system, PtySize};
         use std::io::{Read, Write};
         use std::sync::{Arc, Mutex};
 
         let pair = native_pty_system().openpty(PtySize::default()).unwrap();
         let mut reader = pair.master.try_clone_reader().unwrap();
         let writer = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
-        let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_rash"));
-        command.arg(example("mc.lua"));
-        for argument in arguments {
-            command.arg(argument);
-        }
         command.env("RASH_CONFIG_DIR", &directory.0);
         command.env("TERM", "xterm-256color");
         let child = pair.slave.spawn_command(command).unwrap();
@@ -688,12 +790,173 @@ impl FileManager {
     }
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn lua_repl_handles_terminal_interrupts_and_eof() {
+    let directory = TestDirectory::new();
+    let mut command = portable_pty::CommandBuilder::new(env!("CARGO_BIN_EXE_rash"));
+    command.arg("--lua-repl");
+    let mut terminal = TestTerminal::start(&directory, command);
+    terminal.wait_for("initial Lua prompt", &|| {
+        terminal.output_from(0).contains("lua>")
+    });
+    terminal.expect("number = 41\r", &["lua>"]);
+    terminal.expect("number + 1\r", &["42", "lua>"]);
+    terminal.expect("function unfinished()\r", &["...>"]);
+    terminal.expect("\x03", &["lua>"]);
+    terminal.expect(
+        "print(string.char(81,90,81)); local t=os.clock(); while os.clock()-t < 10 do end\r",
+        &["QZQ"],
+    );
+    terminal.expect("\x03", &["Interrupted", "lua>"]);
+    terminal.expect("number + 2\r", &["43", "lua>"]);
+    terminal.send("\x04");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Some(status) = terminal.child.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "status: {status}; {}",
+                terminal.output_from(0)
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{}",
+            terminal.output_from(0)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn lua_repl_nested_in_interactive_shell_handles_interrupts() {
+    let directory = TestDirectory::new();
+    std::fs::write(
+        directory.0.join("config.toml"),
+        "[shell]\nprompt = 'parent> '\nbusybox = false\n",
+    )
+    .unwrap();
+    let mut command = portable_pty::CommandBuilder::new(env!("CARGO_BIN_EXE_rash"));
+    let mut paths = vec![Path::new(env!("CARGO_BIN_EXE_rash"))
+        .parent()
+        .unwrap()
+        .to_path_buf()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    command.env("PATH", std::env::join_paths(paths).unwrap());
+    let mut terminal = TestTerminal::start(&directory, command);
+    terminal.wait_for("parent prompt", &|| {
+        terminal.output_from(0).contains("parent>")
+    });
+    let binary = env!("CARGO_BIN_EXE_rash").replace('\\', "/");
+    for invocation in [
+        format!("\"{binary}\" --lua-repl\r"),
+        "rash --lua-repl\r".into(),
+        "rash -i\r".into(),
+        format!(
+            "rash -id \"{}\"\r",
+            directory.0.display().to_string().replace('\\', "/")
+        ),
+    ] {
+        terminal.expect(&invocation, &["lua>"]);
+        terminal.expect(
+            "print(string.char(81,90,81)); local t=os.clock(); while os.clock()-t < 10 do end\r",
+            &["QZQ"],
+        );
+        terminal.expect("\x03", &["Interrupted", "lua>"]);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        terminal.expect("40 + 2\r", &["42", "lua>"]);
+        terminal.expect("\x04", &["parent>"]);
+    }
+    terminal.send("\x04");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if let Some(status) = terminal.child.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "status: {status}; {}",
+                terminal.output_from(0)
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{}",
+            terminal.output_from(0)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn busybox_available() -> bool {
     let available = Command::new("busybox").arg("true").status().is_ok();
     if !available {
         eprintln!("skipping file manager test: BusyBox is not on PATH");
     }
     available
+}
+
+#[test]
+fn file_manager_help_works_without_busybox_or_a_terminal() {
+    let directory = TestDirectory::new();
+    let mut expected = None;
+    for args in [
+        vec!["-h"],
+        vec!["--help"],
+        vec!["left", "--editor", "editor command", "--help"],
+    ] {
+        let output = rash_command(&directory)
+            .env("PATH", &directory.0)
+            .arg(example("mc.lua"))
+            .args(args)
+            .output()
+            .unwrap();
+        let output_text = success(&output);
+        assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+        for expected_text in [
+            "Usage: mc.lua",
+            "-h, --help",
+            "--editor COMMAND",
+            "LEFT_DIR",
+            "RIGHT_DIR",
+            "F1",
+            "F3",
+            "F10",
+            "Shift-F6",
+        ] {
+            assert!(output_text.contains(expected_text), "{output_text}");
+        }
+        assert!(!output_text.contains('\x1b'));
+        if let Some(expected) = &expected {
+            assert_eq!(&output_text, expected);
+        } else {
+            expected = Some(output_text);
+        }
+    }
+
+    for command in ["@run examples/mc.lua --help", "@run examples/mc -h"] {
+        let output = rash_command(&directory)
+            .env("PATH", &directory.0)
+            .args(["-c", command])
+            .output()
+            .unwrap();
+        assert_eq!(success(&output), expected.as_deref().unwrap());
+        assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    }
+
+    let output = rash_command(&directory)
+        .env("PATH", &directory.0)
+        .arg(example("mc.lua"))
+        .args(["--editor", "-h"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("BusyBox was not found"));
+    assert!(output.stdout.is_empty());
 }
 
 #[cfg(any(unix, windows))]
@@ -722,7 +985,7 @@ fn file_manager_views_files_safely() {
         .collect();
     std::fs::write(files.join("4.txt"), wide).unwrap();
 
-    let manager = FileManager::start(&directory, &[&files]);
+    let manager = TestTerminal::start_file_manager(&directory, &[&files]);
     manager.expect("", &["Quit"]);
     let (view, down) = ("\x1bOR", "\x1b[B");
     manager.expect(&format!("{down}{view}"), &["inside.txt"]);
@@ -764,7 +1027,7 @@ fn file_manager_sorts_the_active_panel() {
             .unwrap();
     }
 
-    let manager = FileManager::start(&directory, &[&files]);
+    let manager = TestTerminal::start_file_manager(&directory, &[&files]);
     manager.expect("", &["Quit"]);
     for (order, first) in [
         ("N", "marker-c"),
@@ -780,6 +1043,149 @@ fn file_manager_sorts_the_active_panel() {
         manager.expect(&format!("{order}\x1b[H\x1b[B\x1bOR"), &[first]);
         manager.expect("q", &["Quit"]);
     }
+    manager.quit();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn file_manager_renames_entries_safely() {
+    if !busybox_available() {
+        return;
+    }
+    let directory = TestDirectory::new();
+    let files = directory.0.join("files");
+    std::fs::create_dir(&files).unwrap();
+    std::fs::create_dir(files.join("sub")).unwrap();
+    std::fs::write(files.join("sub").join("inner.txt"), "inner").unwrap();
+    std::fs::write(files.join("a.txt"), "original").unwrap();
+    std::fs::write(files.join("occupied.txt"), "existing").unwrap();
+    let manager = TestTerminal::start_file_manager(&directory, &[&files]);
+    let rename = "\x1b[17;2~";
+    manager.expect("", &["Quit"]);
+    manager.expect(
+        &format!("\x1b[H\x1b[B\x1b[B{rename}"),
+        &["Rename to: a.txt"],
+    );
+    manager.expect("\x1b", &["Quit"]);
+    assert!(files.join("a.txt").exists());
+
+    manager.expect(rename, &["Rename to: a.txt"]);
+    manager.expect("\x15renamed.txt\r", &["Renamed: renamed.txt"]);
+    assert!(!files.join("a.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(files.join("renamed.txt")).unwrap(),
+        "original"
+    );
+
+    manager.expect(rename, &["Rename to: renamed.txt"]);
+    manager.expect(
+        "\x15../escape.txt\r",
+        &["Enter a name in the current directory"],
+    );
+    assert!(!directory.0.join("escape.txt").exists());
+    manager.expect(rename, &["Rename to: renamed.txt"]);
+    manager.expect(
+        "\x15sub\r",
+        &["Cannot overwrite: directory or link involved"],
+    );
+    assert!(files.join("sub").join("inner.txt").exists());
+
+    manager.expect(rename, &["Rename to: renamed.txt"]);
+    manager.expect("\x15occupied.txt\r", &["OVERWRITE occupied.txt?"]);
+    manager.expect("n", &["Quit"]);
+    assert_eq!(
+        std::fs::read_to_string(files.join("occupied.txt")).unwrap(),
+        "existing"
+    );
+    assert!(files.join("renamed.txt").exists());
+    manager.expect(rename, &["Rename to: renamed.txt"]);
+    manager.expect("\x15occupied.txt\r", &["OVERWRITE occupied.txt?"]);
+    manager.expect("y", &["Renamed: occupied.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(files.join("occupied.txt")).unwrap(),
+        "original"
+    );
+    assert!(!files.join("renamed.txt").exists());
+
+    #[cfg(windows)]
+    {
+        manager.expect(rename, &["Rename to: occupied.txt"]);
+        manager.expect("\x15OCCUPIED.TXT\r", &["Renamed: OCCUPIED.TXT"]);
+        assert!(std::fs::read_dir(&files)
+            .unwrap()
+            .any(|entry| { entry.unwrap().file_name().to_string_lossy() == "OCCUPIED.TXT" }));
+    }
+    manager.expect(&format!("\x1b[H\x1b[B{rename}"), &["Rename to: sub"]);
+    manager.expect("\x15new folder\r", &["Renamed: new folder"]);
+    assert_eq!(
+        std::fs::read_to_string(files.join("new folder").join("inner.txt")).unwrap(),
+        "inner"
+    );
+
+    #[cfg(windows)]
+    {
+        std::fs::write(files.join("zz\u{65e5}.txt"), "unicode").unwrap();
+        std::fs::write(files.join("zzx.txt"), "bystander").unwrap();
+        manager.expect("g.\r\x1b[F", &["Quit"]);
+        manager.expect(rename, &["Rename to:"]);
+        manager.expect("\x15ascii.txt\r", &["Refused: BusyBox"]);
+        assert_eq!(
+            std::fs::read_to_string(files.join("zz\u{65e5}.txt")).unwrap(),
+            "unicode"
+        );
+        assert_eq!(
+            std::fs::read_to_string(files.join("zzx.txt")).unwrap(),
+            "bystander"
+        );
+        assert!(!files.join("ascii.txt").exists());
+    }
+    manager.quit();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn file_manager_rename_prompt_edits_at_cursor() {
+    if !busybox_available() {
+        return;
+    }
+    let directory = TestDirectory::new();
+    let files = directory.0.join("files");
+    std::fs::create_dir(&files).unwrap();
+    std::fs::write(files.join("alpha.txt"), "content").unwrap();
+    let manager = TestTerminal::start_file_manager(&directory, &[&files]);
+    let rename = "\x1b[17;2~";
+    manager.expect("", &["Quit"]);
+    manager.expect(&format!("\x1b[H\x1b[B{rename}"), &["Rename to: alpha.txt_"]);
+    manager.expect(&"\x1b[D".repeat(4), &["Rename to: alpha_.txt"]);
+    manager.expect("\u{e9}", &["Rename to: alpha\u{e9}_.txt"]);
+    manager.expect("\x08", &["Rename to: alpha_.txt"]);
+    manager.expect("-new", &["Rename to: alpha-new_.txt"]);
+    manager.expect("\x1b[C", &["Rename to: alpha-new._txt"]);
+    manager.expect("\x1b[3~", &["Rename to: alpha-new._xt"]);
+    manager.expect("\x08", &["Rename to: alpha-new_xt"]);
+    manager.expect(".", &["Rename to: alpha-new._xt"]);
+    manager.expect("\x1b[H\x1b[D", &["Rename to: _alpha-new.xt"]);
+    manager.expect("X\x1b[F\x1b[C!", &["Rename to: Xalpha-new.xt!_"]);
+    manager.expect("\r", &["Renamed: Xalpha-new.xt!"]);
+    assert_eq!(
+        std::fs::read_to_string(files.join("Xalpha-new.xt!")).unwrap(),
+        "content"
+    );
+
+    let long_name = format!("{}.txt", "z".repeat(90));
+    std::fs::write(files.join(&long_name), "long").unwrap();
+    manager.expect("g.\r", &["Quit"]);
+    manager.expect("\x1b[F", &["Quit"]);
+    manager.expect(rename, &[".txt_"]);
+    manager.expect("\x1b[H", &["Rename to: _zzzz"]);
+    manager.expect("z", &["Rename to: z_zzzz"]);
+    manager.expect("\x1b[F", &[".txt_"]);
+    manager.expect("\r", &["Renamed: z"]);
+    assert!(!files.join(&long_name).exists());
+    assert_eq!(
+        std::fs::read_to_string(files.join(format!("z{long_name}"))).unwrap(),
+        "long"
+    );
     manager.quit();
 }
 
@@ -831,7 +1237,10 @@ fn file_manager_edits_copies_moves_creates_and_deletes() {
         std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let manager = FileManager::start(&directory, &[Path::new("--editor"), &editor, &left, &right]);
+    let manager = TestTerminal::start_file_manager(
+        &directory,
+        &[Path::new("--editor"), &editor, &left, &right],
+    );
     let send = |keys: &str| manager.send(keys);
     let wait_for = |step: &str, condition: &dyn Fn() -> bool| manager.wait_for(step, condition);
     let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
@@ -1102,6 +1511,78 @@ fn command_resolution_prefers_aliases_lua_busybox_then_path() {
 }
 
 #[test]
+fn lua_directory_defaults_to_examples_relative_to_executable() {
+    let directory = TestDirectory::new();
+    let layout = directory.0.join("distribution with spaces");
+    let bin = layout.join("target").join("debug");
+    let examples = layout.join("examples");
+    let working = directory.0.join("working");
+    let path_dir = directory.0.join("path");
+    let override_dir = directory.0.join("override");
+    for path in [&bin, &examples, &working, &path_dir, &override_dir] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let binary = bin.join(if cfg!(windows) { "rash.exe" } else { "rash" });
+    std::fs::copy(env!("CARGO_BIN_EXE_rash"), &binary).unwrap();
+    std::fs::write(
+        directory.0.join("config.toml"),
+        "[shell]\nbusybox = false\n",
+    )
+    .unwrap();
+    std::fs::write(working.join("directory_choice.lua"), "print('local')").unwrap();
+    std::fs::write(examples.join("directory_choice.lua"), "print('default')").unwrap();
+    std::fs::write(path_dir.join("directory_choice.lua"), "print('path')").unwrap();
+    std::fs::write(examples.join("default_inner.lua"), "print('nested')").unwrap();
+    std::fs::write(
+        examples.join("default_outer.lua"),
+        "assert(rash.run('default_inner') == 0)",
+    )
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(path_dir).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let run = |command: &str| {
+        Command::new(&binary)
+            .current_dir(&working)
+            .env("RASH_CONFIG_DIR", &directory.0)
+            .env("PATH", &path)
+            .args(["-c", command])
+            .output()
+            .unwrap()
+    };
+
+    assert_eq!(success(&run("directory_choice")), "local\n");
+    std::fs::remove_file(working.join("directory_choice.lua")).unwrap();
+    for command in [
+        "directory_choice",
+        "directory_choice.lua",
+        "@pwd | directory_choice",
+    ] {
+        assert_eq!(success(&run(command)), "default\n", "{command}");
+    }
+    assert_eq!(success(&run("@pwd | default_outer")), "nested\n");
+    assert!(
+        success(&run("@config shell")).contains(&format!("Lua directory: {}", examples.display()))
+    );
+    assert_eq!(run("@run directory_choice").status.code(), Some(1));
+    assert_eq!(run("./directory_choice").status.code(), Some(127));
+
+    std::fs::write(
+        directory.0.join("config.toml"),
+        "[shell]\nbusybox = false\nlua_dir = 'override'\n",
+    )
+    .unwrap();
+    assert_eq!(success(&run("directory_choice")), "path\n");
+    std::fs::write(
+        override_dir.join("directory_choice.lua"),
+        "print('override')",
+    )
+    .unwrap();
+    assert_eq!(success(&run("directory_choice")), "override\n");
+}
+
+#[test]
 fn lua_directory_accepts_absolute_paths_and_reports_invalid_settings() {
     let directory = TestDirectory::new();
     let lua_dir = directory.0.join("absolute scripts");
@@ -1129,7 +1610,13 @@ fn lua_directory_accepts_absolute_paths_and_reports_invalid_settings() {
         let output = run("rash_configured_script");
         assert_eq!(output.status.code(), Some(127));
         assert!(text(&output.stderr).contains("shell.lua_dir must be a non-empty string"));
-        assert!(success(&run("@config shell")).contains("Lua directory: not configured"));
+        let mut default = PathBuf::from(env!("CARGO_BIN_EXE_rash"));
+        default.pop();
+        default.pop();
+        default.pop();
+        default.push("examples");
+        assert!(success(&run("@config shell"))
+            .contains(&format!("Lua directory: {}", default.display())));
     }
 }
 

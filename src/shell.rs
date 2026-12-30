@@ -190,6 +190,15 @@ pub struct Shell {
 impl Shell {
     pub fn new(config_directory: Option<&Path>) -> Result<Self, String> {
         let mut shell = Self::with_config_directory(config_dir(config_directory)?);
+        let executable = env::current_exe()
+            .map_err(|error| format!("rash: cannot locate executable: {error}"))?;
+        let mut lua_dir = executable
+            .parent()
+            .ok_or("rash: executable path has no parent directory")?
+            .to_path_buf();
+        lua_dir.pop();
+        lua_dir.pop();
+        shell.lua_dir = Some(lua_dir.join("examples"));
         shell.load_config();
         Ok(shell)
     }
@@ -379,6 +388,22 @@ impl Shell {
         lua::execute(source, "<command>", &[], &mut shell_command, interrupt)
     }
 
+    pub fn lua_repl(&mut self) -> i32 {
+        let interrupt = match interactive_interrupt() {
+            Ok(interrupt) => interrupt,
+            Err(error) => {
+                eprintln!("rash: {error}");
+                return 1;
+            }
+        };
+        interrupt.store(false, Ordering::SeqCst);
+        self.interrupt = Some(Arc::clone(&interrupt));
+        let mut shell_command = |command: &str| self.execute_shell_inner(command);
+        let status = lua::repl(&mut shell_command, interrupt);
+        self.interrupt = None;
+        status
+    }
+
     fn run_startup(&mut self) {
         match fs::metadata(&self.startup_path) {
             Ok(metadata) if metadata.is_file() => {
@@ -487,6 +512,7 @@ impl Shell {
             self.cwd.clone(),
             self.aliases.keys().cloned().collect(),
             self.busybox_applets.iter().cloned().collect(),
+            self.lua_dir.clone(),
         )
     }
 
@@ -1488,9 +1514,14 @@ impl Shell {
             if self.interrupted() {
                 return 130;
             }
-            match spawn_shell_external(command, None, None)
-                .and_then(|mut child| finish_foreground(&mut child, self.interrupt.as_deref()))
-            {
+            let lua_repl = is_current_lua_repl(command);
+            match spawn_shell_external(command, None, None).and_then(|mut child| {
+                if lua_repl {
+                    finish_lua_repl_foreground(&mut child, self.interrupt.as_deref())
+                } else {
+                    finish_foreground(&mut child, self.interrupt.as_deref())
+                }
+            }) {
                 Ok(status) => status,
                 Err(error) => {
                     eprintln!("rash: {}: {}", command[0], error);
@@ -1586,6 +1617,69 @@ impl Shell {
 
     fn execute_foreground(&self, command: Command) -> io::Result<i32> {
         run_foreground(command, self.interrupt.as_deref())
+    }
+}
+
+fn is_current_lua_repl(command: &[String]) -> bool {
+    if !command.iter().skip(1).any(|arg| {
+        arg == "--lua-repl" || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains('i'))
+    }) {
+        return false;
+    }
+    let Ok(cli) = <crate::Cli as clap::Parser>::try_parse_from(command) else {
+        return false;
+    };
+    if !cli.lua_repl || cli.help {
+        return false;
+    }
+    let Ok(current_exe) = env::current_exe().and_then(fs::canonicalize) else {
+        return false;
+    };
+    let program = Path::new(&command[0]);
+    let candidate = if program.is_absolute() || program.components().count() > 1 {
+        Some(program.to_path_buf())
+    } else {
+        // Windows searches the current executable's directory before PATH.
+        #[cfg(windows)]
+        if program.file_stem().is_some_and(|stem| {
+            current_exe
+                .file_stem()
+                .is_some_and(|own| stem.eq_ignore_ascii_case(own))
+        }) && (program.extension().is_none()
+            || program
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+        {
+            return true;
+        }
+        crate::services::find_executable(&command[0])
+    };
+    candidate
+        .and_then(|path| {
+            fs::canonicalize(&path).ok().or_else(|| {
+                #[cfg(windows)]
+                if path.extension().is_none() {
+                    return fs::canonicalize(path.with_extension("exe")).ok();
+                }
+                None
+            })
+        })
+        .is_some_and(|path| path == current_exe)
+}
+
+fn finish_lua_repl_foreground(
+    child: &mut Child,
+    interrupt: Option<&AtomicBool>,
+) -> io::Result<i32> {
+    loop {
+        match wait_foreground(child, interrupt)? {
+            Some(status) => return Ok(status.code().unwrap_or(1)),
+            None => {
+                if let Some(interrupt) = interrupt {
+                    interrupt.store(false, Ordering::SeqCst);
+                }
+            }
+        }
     }
 }
 
@@ -3172,6 +3266,7 @@ mod tests {
         }
         let directory = PathBuf::from(std::env::var_os("RASH_REPL_TEST_DIR").unwrap());
         let mut shell = test_shell_at(&directory);
+        shell.load_config();
         shell.prompt = "\x1b[32mRASH-PTY> \x1b[0m".into();
         shell.history.enabled = false;
         let executable = std::env::current_exe().unwrap();
@@ -3229,6 +3324,14 @@ mod tests {
         }
 
         fn with_size(directory: &TestDirectory, size: portable_pty::PtySize) -> Self {
+            Self::with_size_and_path(directory, size, std::ffi::OsStr::new(""))
+        }
+
+        fn with_size_and_path(
+            directory: &TestDirectory,
+            size: portable_pty::PtySize,
+            path: &std::ffi::OsStr,
+        ) -> Self {
             use std::io::Read;
 
             let pair = portable_pty::native_pty_system()
@@ -3246,7 +3349,7 @@ mod tests {
             command.env("RASH_REPL_TEST_DIR", &directory.0);
             command.env("RASH_JOB_TEST_MODE", "completion");
             command.env("TERM", "xterm-256color");
-            command.env("PATH", "");
+            command.env("PATH", path);
             let child = pair.slave.spawn_command(command).unwrap();
             drop(pair.slave);
             let (sender, output) = std::sync::mpsc::channel();
@@ -3383,6 +3486,80 @@ mod tests {
         terminal.expect("test result: ok.");
         terminal.expect_success();
         assert!(!terminal.transcript.contains("RASH_PTY_CANCELED_EXECUTED"));
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn interactive_repl_completes_configured_lua_commands() {
+        let directory = TestDirectory::new();
+        let scripts = directory.0.join("scripts folder");
+        std::fs::create_dir(&scripts).unwrap();
+        std::fs::write(
+            directory.0.join("config.toml"),
+            "[shell]\nlua_dir = 'scripts folder'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            scripts.join("rash_luadir_unique script.lua"),
+            "print('RASH_PTY_LUA_DIR_EXECUTED')",
+        )
+        .unwrap();
+        let mut terminal = TestPty::new(&directory);
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"rash_luadir_uni\t\r");
+        terminal.expect("RASH_PTY_LUA_DIR_EXECUTED");
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"\x04");
+        terminal.expect("test result: ok.");
+        terminal.expect_success();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn interactive_tab_prefers_lua_directory_to_path() {
+        let directory = TestDirectory::new();
+        let scripts = directory.0.join("scripts");
+        let bin = directory.0.join("bin");
+        std::fs::create_dir(&scripts).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::write(
+            directory.0.join("config.toml"),
+            "[shell]\nlua_dir = 'scripts'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            scripts.join("rash_priority_z.lua"),
+            "print('RASH_PTY_LUA_PRIORITY')",
+        )
+        .unwrap();
+        #[cfg(windows)]
+        std::fs::write(
+            bin.join("rash_priority_a.cmd"),
+            "@echo off\r\necho RASH_PTY_PATH_PRIORITY\r\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = bin.join("rash_priority_a");
+            std::fs::write(&path, "#!/bin/sh\nprintf 'RASH_PTY_PATH_PRIORITY\\n'\n").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut terminal = TestPty::with_size_and_path(
+            &directory,
+            portable_pty::PtySize::default(),
+            bin.as_os_str(),
+        );
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"rash_priority_\t\r");
+        terminal.expect("RASH_PTY_LUA_PRIORITY");
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"rash_priority_\t\t\r");
+        terminal.expect("RASH_PTY_PATH_PRIORITY");
+        terminal.expect("RASH-PTY>");
+        terminal.send(b"\x04");
+        terminal.expect("test result: ok.");
+        terminal.expect_success();
     }
 
     #[cfg(any(unix, windows))]

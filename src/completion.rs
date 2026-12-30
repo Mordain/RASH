@@ -15,6 +15,7 @@ pub struct CompletionState {
     pub cwd: PathBuf,
     pub aliases: Vec<String>,
     pub applets: Vec<String>,
+    lua_dir: Option<PathBuf>,
     path: Option<OsString>,
     env_names: Vec<String>,
     #[cfg(windows)]
@@ -22,11 +23,17 @@ pub struct CompletionState {
 }
 
 impl CompletionState {
-    pub fn new(cwd: PathBuf, aliases: Vec<String>, applets: Vec<String>) -> Self {
+    pub fn new(
+        cwd: PathBuf,
+        aliases: Vec<String>,
+        applets: Vec<String>,
+        lua_dir: Option<PathBuf>,
+    ) -> Self {
         Self {
             cwd,
             aliases,
             applets,
+            lua_dir,
             path: env::var_os("PATH"),
             env_names: env::vars_os()
                 .filter_map(|(name, _)| name.into_string().ok())
@@ -61,6 +68,8 @@ impl CompletionState {
             || previous.ends_with('|')
             || previous.ends_with('&')
             || previous.ends_with(';');
+        let mut lua_candidates = BTreeSet::new();
+        let mut path_candidates = BTreeSet::new();
 
         if command_position && !word.contains('/') && !word.contains('\\') {
             for name in BUILTINS {
@@ -79,10 +88,81 @@ impl CompletionState {
                     candidates.insert(name.to_string());
                 }
             }
-            self.path_commands(&word, &mut candidates);
+            self.lua_commands(&word, &mut lua_candidates);
+            self.path_commands(&word, &mut path_candidates);
         }
         self.path_candidates(&word, &mut candidates);
-        (start, pairs(candidates))
+        if lua_candidates.is_empty() {
+            candidates.extend(path_candidates);
+            return (start, pairs(candidates));
+        }
+        let mut seen = BTreeSet::new();
+        let ordered = [candidates, lua_candidates, path_candidates]
+            .into_iter()
+            .flatten()
+            .filter(|candidate| seen.insert(candidate.clone()))
+            .map(|candidate| Pair {
+                display: candidate.clone(),
+                replacement: candidate,
+            })
+            .collect();
+        (start, ordered)
+    }
+
+    fn lua_commands(&self, prefix: &str, candidates: &mut BTreeSet<String>) {
+        let Some(directory) = &self.lua_dir else {
+            return;
+        };
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return;
+            }
+            Err(error) => {
+                eprintln!(
+                    "rash: cannot read Lua completion directory {}: {error}",
+                    directory.display()
+                );
+                return;
+            }
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    eprintln!(
+                        "rash: cannot read Lua completion entry in {}: {error}",
+                        directory.display()
+                    );
+                    continue;
+                }
+            };
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('@')
+                || (name.starts_with('.') && !prefix.starts_with('.'))
+                || !starts_with(&name, prefix, cfg!(windows))
+                || !Path::new(&name)
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("lua"))
+            {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(metadata) if metadata.is_file() => insert_quoted(&name, candidates),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    eprintln!("rash: cannot inspect {}: {error}", entry.path().display());
+                }
+            }
+        }
     }
 
     fn path_commands(&self, prefix: &str, candidates: &mut BTreeSet<String>) {
@@ -505,6 +585,99 @@ mod tests {
             shlex::split(&selected).unwrap(),
             ["run", "folder space/map file.lua"]
         );
+    }
+
+    #[test]
+    fn completes_lua_directory_commands_without_changing_path_completion() {
+        let fixture = Fixture::new();
+        let mut state = fixture.state();
+        let lua_dir = fixture.0.join("script folder");
+        fs::create_dir(&lua_dir).unwrap();
+        fs::write(lua_dir.join("map file.lua"), "").unwrap();
+        fs::write(lua_dir.join("map.extra.LuA"), "").unwrap();
+        fs::write(lua_dir.join("map-data.txt"), "").unwrap();
+        fs::create_dir(lua_dir.join("map-directory.lua")).unwrap();
+        fs::write(lua_dir.join(".hidden.lua"), "").unwrap();
+        fs::write(lua_dir.join("@map.lua"), "").unwrap();
+        state.lua_dir = Some(lua_dir);
+
+        let (_, candidates) = replacements(&state, "map");
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.contains(&"map.extra.LuA".into()));
+        assert!(candidates
+            .iter()
+            .any(|candidate| shlex::split(candidate).unwrap() == ["map file.lua"]));
+        let (start, candidates) = replacements(&state, "@pwd | 'map f");
+        assert_eq!(candidates.len(), 1);
+        let selected = format!("{}{}", &"@pwd | 'map f"[..start], candidates[0]);
+        assert_eq!(
+            shlex::split(&selected).unwrap(),
+            ["@pwd", "|", "map file.lua"]
+        );
+        assert!(replacements(&state, "@run map").1.is_empty());
+        assert!(replacements(&state, "command map").1.is_empty());
+        assert!(replacements(&state, "./map").1.is_empty());
+        assert!(replacements(&state, "@map").1.is_empty());
+        assert!(replacements(&state, ".hid")
+            .1
+            .contains(&".hidden.lua".into()));
+
+        fs::write(fixture.0.join("map.extra.LuA"), "").unwrap();
+        assert_eq!(replacements(&state, "map.extra").1, vec!["map.extra.LuA"]);
+        state.lua_dir = Some(fixture.0.join("missing"));
+        assert_eq!(replacements(&state, "map").1, vec!["map.extra.LuA"]);
+    }
+
+    #[test]
+    fn lua_directory_completions_precede_path_and_are_deduplicated() {
+        let fixture = Fixture::new();
+        let mut state = fixture.state();
+        let lua_dir = fixture.0.join("scripts");
+        let bin = fixture.0.join("bin");
+        fs::create_dir(&lua_dir).unwrap();
+        fs::create_dir(&bin).unwrap();
+        for name in ["rank-dup.lua", "rank-y.lua", "rank-z.lua"] {
+            fs::write(lua_dir.join(name), "").unwrap();
+        }
+        fs::write(fixture.0.join("rank-dup.lua"), "").unwrap();
+        let executable = bin.join(if cfg!(windows) {
+            "rank-a.exe"
+        } else {
+            "rank-a"
+        });
+        fs::write(&executable, "").unwrap();
+        fs::write(bin.join("rank-dup.lua"), "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&executable, &bin.join("rank-dup.lua")] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        #[cfg(windows)]
+        {
+            state.extensions = vec!["exe".into(), "lua".into()];
+        }
+        state.lua_dir = Some(lua_dir);
+        state.path = Some(env::join_paths([&bin]).unwrap());
+        let candidates = replacements(&state, "rank-").1;
+        assert_eq!(
+            &candidates[..3],
+            ["rank-dup.lua", "rank-y.lua", "rank-z.lua"]
+        );
+        assert!(candidates.iter().position(|name| name == "rank-a").unwrap() >= 3);
+        assert_eq!(
+            candidates
+                .iter()
+                .filter(|name| *name == "rank-dup.lua")
+                .count(),
+            1
+        );
+        assert_eq!(replacements(&state, "@pwd | rank-").1, candidates);
+
+        state.lua_dir = None;
+        let candidates = replacements(&state, "rank-").1;
+        assert_eq!(candidates[0], "rank-a");
     }
 
     #[cfg(windows)]

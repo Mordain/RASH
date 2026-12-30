@@ -587,7 +587,7 @@ fn is_executable(_path: &Path, metadata: &fs::Metadata) -> bool {
     metadata.is_file()
 }
 
-fn find_executable(command: &str) -> Option<PathBuf> {
+pub(crate) fn find_executable(command: &str) -> Option<PathBuf> {
     if command.is_empty() {
         return None;
     }

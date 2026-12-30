@@ -33,6 +33,9 @@ struct Cli {
     /// Execute a Lua command
     #[arg(short = 'l', allow_hyphen_values = true, conflicts_with_all = ["command", "check", "script_and_args"])]
     lua_command: Option<String>,
+    /// Start an interactive Lua session
+    #[arg(short = 'i', long, conflicts_with_all = ["command", "lua_command", "check", "script_and_args", "internal_pipeline"])]
+    lua_repl: bool,
     /// Check Lua syntax without running
     #[arg(long)]
     check: Option<PathBuf>,
@@ -109,6 +112,8 @@ fn main() {
         shell.execute_line(&command)
     } else if let Some(command) = cli.lua_command {
         shell.execute_lua(&command)
+    } else if cli.lua_repl {
+        shell.lua_repl()
     } else if !cli.script_and_args.is_empty() {
         let mut arguments = cli.script_and_args.into_iter();
         let script = PathBuf::from(arguments.next().expect("script is present"));
@@ -151,6 +156,12 @@ mod tests {
         assert!(cli.config_dir.is_none());
         assert!(Cli::try_parse_from(["rash", "--help"]).unwrap().help);
         assert!(Cli::try_parse_from(["rash", "-h"]).unwrap().help);
+        let cli = Cli::try_parse_from(["rash", "example.lua", "--lua-repl"]).unwrap();
+        assert!(!cli.lua_repl);
+        assert_eq!(cli.script_and_args[1], "--lua-repl");
+        let cli = Cli::try_parse_from(["rash", "example.lua", "-i"]).unwrap();
+        assert!(!cli.lua_repl);
+        assert_eq!(cli.script_and_args[1], "-i");
     }
 
     #[test]
@@ -167,5 +178,41 @@ mod tests {
         }
         let cli = Cli::try_parse_from(["rash", "-l", "-- Lua comment"]).unwrap();
         assert_eq!(cli.lua_command.as_deref(), Some("-- Lua comment"));
+    }
+
+    #[test]
+    fn lua_repl_conflicts_with_other_execution_modes() {
+        for args in [
+            vec!["rash", "--lua-repl", "-c", "echo hi"],
+            vec!["rash", "--lua-repl", "-l", "print(1)"],
+            vec!["rash", "--lua-repl", "--check", "example.lua"],
+            vec!["rash", "--lua-repl", "example.lua"],
+            vec!["rash", "--lua-repl", "--internal-pipeline"],
+            vec!["rash", "-i", "-c", "echo hi"],
+            vec!["rash", "-i", "-l", "print(1)"],
+            vec!["rash", "-i", "--check", "example.lua"],
+            vec!["rash", "-i", "example.lua"],
+            vec!["rash", "-i", "--internal-pipeline"],
+        ] {
+            assert!(matches!(
+                Cli::try_parse_from(args),
+                Err(error) if error.kind() == clap::error::ErrorKind::ArgumentConflict
+            ));
+        }
+        assert!(
+            Cli::try_parse_from(["rash", "--lua-repl"])
+                .unwrap()
+                .lua_repl
+        );
+        assert!(Cli::try_parse_from(["rash", "-i"]).unwrap().lua_repl);
+        assert!(
+            Cli::try_parse_from(["rash", "-id", "config"])
+                .unwrap()
+                .lua_repl
+        );
+        assert!(Cli::command()
+            .render_long_help()
+            .to_string()
+            .contains("-i, --lua-repl"));
     }
 }

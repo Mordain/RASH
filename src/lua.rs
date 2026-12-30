@@ -1,11 +1,12 @@
 use crate::services::{Services, Value as ServiceValue};
 use mlua::{
-    Error, HookTriggers, Lua, LuaSerdeExt, MetaMethod, UserData, UserDataMethods, Value, Variadic,
-    VmState,
+    Error, Function, HookTriggers, Lua, LuaSerdeExt, MetaMethod, MultiValue, UserData,
+    UserDataMethods, Value, Variadic, VmState,
 };
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{ToPrimitive, Zero};
+use rustyline::{error::ReadlineError, DefaultEditor};
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::io::{self, Write};
@@ -270,6 +271,133 @@ pub fn execute(
     shell_command: &mut dyn FnMut(&str) -> i32,
     interrupt: Option<Arc<AtomicBool>>,
 ) -> i32 {
+    with_runtime(name, args, shell_command, interrupt, |lua, _, _| {
+        lua.load(source_text(source))
+            .set_name(format!("@{name}"))
+            .exec()
+    })
+}
+
+pub fn repl(shell_command: &mut dyn FnMut(&str) -> i32, interrupt: Arc<AtomicBool>) -> i32 {
+    let mut editor = match DefaultEditor::new() {
+        Ok(editor) => editor,
+        Err(error) => {
+            eprintln!("rash: cannot initialize line editor: {error}");
+            return 1;
+        }
+    };
+    with_runtime(
+        "<repl>",
+        &[],
+        shell_command,
+        Some(interrupt),
+        |lua, exit_status, interrupt| {
+            let mut input = String::new();
+            loop {
+                let prompt = if input.is_empty() { "lua> " } else { "...> " };
+                match editor.readline(prompt) {
+                    Ok(line) => {
+                        if interrupt.is_some_and(|flag| flag.swap(false, Ordering::SeqCst)) {
+                            input.clear();
+                            eprintln!("Interrupted");
+                            continue;
+                        }
+                        if !input.is_empty() {
+                            input.push('\n');
+                        }
+                        input.push_str(&line);
+                    }
+                    Err(ReadlineError::Interrupted) => {
+                        if let Some(flag) = interrupt {
+                            flag.store(false, Ordering::SeqCst);
+                        }
+                        input.clear();
+                        continue;
+                    }
+                    Err(ReadlineError::Eof) => {
+                        if !input.is_empty() {
+                            compile_repl_input(lua, &input)?;
+                        }
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        return Err(Error::external(io::Error::other(format!(
+                            "rash: cannot read input: {error}"
+                        ))));
+                    }
+                }
+
+                if input.trim().is_empty() {
+                    input.clear();
+                    continue;
+                }
+                let compiled = compile_repl_input(lua, &input);
+                if compiled.as_ref().is_err_and(incomplete_input) {
+                    continue;
+                }
+                if let Err(error) = editor.add_history_entry(input.as_str()) {
+                    eprintln!("rash: cannot add Lua input to history: {error}");
+                }
+                input.clear();
+                let result = compiled.and_then(|function| {
+                    let values = function.call::<MultiValue>(())?;
+                    if !values.is_empty()
+                        && exit_status.get().is_none()
+                        && !interrupt.is_some_and(|flag| flag.load(Ordering::SeqCst))
+                    {
+                        lua.globals().get::<Function>("print")?.call::<()>(values)?;
+                    }
+                    Ok(())
+                });
+                if let Some(status) = exit_status.get() {
+                    return Err(Error::external(ScriptExit(status)));
+                }
+                if interrupt.is_some_and(|flag| flag.swap(false, Ordering::SeqCst)) {
+                    eprintln!("Interrupted");
+                } else if let Err(error) = result {
+                    eprintln!("{error}");
+                }
+            }
+        },
+    )
+}
+
+fn compile_repl_input(lua: &Lua, input: &str) -> mlua::Result<Function> {
+    let expression = input.strip_prefix('=').unwrap_or(input);
+    let expression = lua
+        .load(format!("return {expression}"))
+        .set_name("=stdin")
+        .into_function();
+    let expression_error = match expression {
+        Ok(function) => return Ok(function),
+        Err(error) if input.starts_with('=') => return Err(error),
+        Err(error) => error,
+    };
+    match lua.load(input).set_name("=stdin").into_function() {
+        Err(error) if !incomplete_input(&error) && incomplete_input(&expression_error) => {
+            Err(expression_error)
+        }
+        result => result,
+    }
+}
+
+fn incomplete_input(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::SyntaxError {
+            incomplete_input: true,
+            ..
+        }
+    )
+}
+
+fn with_runtime(
+    name: &str,
+    args: &[String],
+    shell_command: &mut dyn FnMut(&str) -> i32,
+    interrupt: Option<Arc<AtomicBool>>,
+    run: impl FnOnce(&Lua, &Cell<Option<i32>>, Option<&AtomicBool>) -> mlua::Result<()>,
+) -> i32 {
     let lua = Lua::new();
     let exit_status = Rc::new(Cell::new(None));
     if let Some(flag) = interrupt.clone() {
@@ -433,9 +561,7 @@ pub fn execute(
             )?;
         }
         globals.set("rash", rash)?;
-        lua.load(source_text(source))
-            .set_name(format!("@{name}"))
-            .exec()
+        run(&lua, &exit_status, interrupt.as_deref())
     });
     if interrupt
         .as_ref()
