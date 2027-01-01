@@ -193,6 +193,10 @@ directory and before `PATH`. By default this is `../../examples` relative to the
 executable's directory. An explicit setting overrides the default; relative
 settings are relative to the configuration directory. This does not affect
 explicit paths or `@run`. Run `@config shell` to see the effective folder.
+Set `shell.raylib` to the full path of the raylib library used by `rash.gfx`;
+relative paths are relative to the configuration directory. A non-empty
+`RASH_RAYLIB` environment variable takes precedence. Run `@status` to see which
+library will be used.
 
 Example:
 
@@ -201,6 +205,7 @@ Example:
 prompt = "{esc}[1;32m{user}{esc}[0m@{esc}[1;31m{host}{esc}[0m:{esc}[1;35m{cwd}{esc}[0m [{status}]$ "
 busybox = "busybox"
 # lua_dir = "scripts"
+# raylib = 'C:\tools\raylib\lib\raylib.dll'
 
 [history]
 enabled = true
@@ -273,7 +278,10 @@ Backspace/Delete; Ctrl+U clears it and Esc cancels.
 Existing files require overwrite confirmation; directories and links are not
 overwritten.
 
-The F3 viewer picks a converter from the file's content and extension. BusyBox
+The F3 viewer picks a converter from the file's content and extension. When
+raylib is installed, Enter or F3 on an image type that `iv.lua` supports opens
+[examples/iv.lua](examples/iv.lua) instead; this takes priority over the other
+converters. BusyBox
 covers text, hex, ZIP-based files (including Office and EPUB), tar and
 compressed archives, and printable strings from binaries. These programs on
 `PATH` improve other formats when present:
@@ -326,6 +334,19 @@ wheel or left/right click to zoom, the left/right arrows to pan, the up/down
 arrows to change detail, R to reset, and Escape to quit. The picture sharpens
 progressively after each change. It needs raylib, as above. Deep zooms are
 limited by double-precision numbers.
+
+## Example: Image viewer
+
+Run `@run examples/iv.lua FILE` (or a directory) to view images. Left/right
+arrows browse the directory, the mouse wheel zooms, dragging pans, F fits, 1
+shows actual size, and Escape quits. `@run examples/iv.lua --help` lists the
+formats available on your computer. It needs raylib, as above.
+
+Common formats are decoded by RASH; on Windows, installed system codecs add
+others such as HEIC, AVIF, and camera RAW. For anything else the viewer uses
+`rsvg-convert`, `djxl`, `heif-dec`, `dcraw_emu`, ImageMagick, Inkscape, or
+FFmpeg if found on PATH. These programs parse the file you open, so keep them
+up to date and be careful with untrusted files.
 
 ## Security and trust
 

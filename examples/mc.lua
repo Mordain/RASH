@@ -2,7 +2,8 @@
 -- Usage: mc.lua [--editor COMMAND] [LEFT_DIR [RIGHT_DIR]] [-h|--help]
 --
 -- The editor is --editor, else the MC_EDITOR environment variable, else
--- BusyBox vi. File operations use BusyBox cp, mv, mkdir and rm.
+-- BusyBox vi. File operations use BusyBox cp, mv, mkdir and rm. When raylib is
+-- installed, images open in iv.lua, found beside this script.
 
 local windows = package.config:sub(1, 1) == "\\"
 local separator = windows and "\\" or "/"
@@ -27,6 +28,7 @@ local function print_help()
     print("                       n/e/s/t/u select; uppercase or r reverses")
     print("  F3, F4               View, edit")
     print("                       Viewer: arrows/PgUp/PgDn scroll, x toggles hex")
+    print("  Enter, F3 on images  View with iv.lua, if raylib is installed")
     print("  F5, F6               Copy, move to the other panel")
     print("  Shift-F6             Rename in the current directory")
     print("  F7, F8               Create directory, delete")
@@ -779,6 +781,38 @@ local function pager(title, label, lines, raw)
     rash.write("\27[?7h" .. NORMAL .. "\27[2J")
 end
 
+local viewer = (arg[0]:match("^(.*[/\\])") or "") .. "iv.lua"
+local image_extensions
+
+-- Opens the selected image in iv.lua, ahead of any other action on it. Returns
+-- false when the selection is not an image or raylib is not installed.
+local function view_image()
+    local panel = panels[active]
+    local entry = panel.entries[panel.cursor]
+    if not entry or entry.dir then return false end
+    if not (rash.gfx and rash.gfx.available and rash.gfx.available()) then return false end
+    if image_extensions == nil then
+        local chunk = loadfile(viewer)
+        local ok, extensions = pcall(chunk or error, "--list-extensions")
+        image_extensions = ok and extensions or false
+    end
+    if not image_extensions or not image_extensions[extension(entry.name)] then return false end
+    local path = join(panel.path, entry.name)
+    -- Devices and pipes could block forever.
+    if not windows and rash.exec(busybox, { "test", "-f", path }) ~= 0 then return false end
+
+    status_line("Viewing " .. entry.name .. " (Esc closes the image window)")
+    local _, height = screen_size()
+    rash.write("\27[" .. (height - 1) .. ";1H\27[J")
+    local ok, status = pcall(rash.exec, rash.executable, { viewer, path })
+    if not ok or status ~= 0 then
+        pause()
+        message = "Image viewer failed: " .. entry.name
+    end
+    rash.write("\27[2J")
+    return true
+end
+
 local function view()
     local entry, path = selected()
     if not entry or unsafe_for_busybox({ path }) then return end
@@ -877,7 +911,7 @@ local function main()
         elseif key == "end" then
             panel.cursor = math.max(1, #panel.entries)
         elseif key == "enter" then
-            open()
+            if not view_image() then open() end
         elseif key == "backspace" then
             local parent, name = parent_of(panel.path)
             if parent then load(panel, parent, name) end
@@ -891,7 +925,7 @@ local function main()
         elseif key == "f1" or key == "1" then
             choose_sort()
         elseif key == "f3" or key == "3" then
-            view()
+            if not view_image() then view() end
         elseif key == "f4" or key == "4" then
             edit()
         elseif key == "f5" or key == "5" then

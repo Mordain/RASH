@@ -561,28 +561,40 @@ impl Shell {
         self.config_status = ConfigStatus::Loaded;
     }
 
+    /// Reads a `[shell]` path setting; relative paths start at the
+    /// configuration directory.
+    fn config_relative_path(&self, shell: &toml::Table, key: &str) -> Option<PathBuf> {
+        let Some(value) = shell.get(key)?.as_str().filter(|path| !path.is_empty()) else {
+            eprintln!("rash: shell.{key} must be a non-empty string");
+            return None;
+        };
+        let path = self
+            .config_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(value);
+        std::path::absolute(&path)
+            .map_err(|error| {
+                eprintln!(
+                    "rash: cannot resolve shell.{key} {}: {error}",
+                    path.display()
+                )
+            })
+            .ok()
+    }
+
     fn apply_config(&mut self, config: &toml::Value) {
         if let Some(shell) = config.get("shell").and_then(toml::Value::as_table) {
             if let Some(prompt) = shell.get("prompt").and_then(toml::Value::as_str) {
                 self.prompt = prompt.to_string();
             }
-            if let Some(value) = shell.get("lua_dir") {
-                match value.as_str() {
-                    Some(path) if !path.is_empty() => {
-                        let directory = self
-                            .config_path
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .join(path);
-                        match std::path::absolute(&directory) {
-                            Ok(path) => self.lua_dir = Some(path),
-                            Err(error) => eprintln!(
-                                "rash: cannot resolve shell.lua_dir {}: {error}",
-                                directory.display()
-                            ),
-                        }
-                    }
-                    _ => eprintln!("rash: shell.lua_dir must be a non-empty string"),
+            if let Some(path) = self.config_relative_path(shell, "lua_dir") {
+                self.lua_dir = Some(path);
+            }
+            if let Some(path) = self.config_relative_path(shell, "raylib") {
+                // The environment variable takes precedence over the file.
+                if env::var_os("RASH_RAYLIB").is_none_or(|value| value.is_empty()) {
+                    env::set_var("RASH_RAYLIB", path);
                 }
             }
             match shell.get("busybox") {
@@ -2428,6 +2440,7 @@ mod tests {
         )));
         let version: String = mlua::Lua::new().globals().get("_VERSION").unwrap();
         assert!(text.contains(&format!("Lua runtime: {version} (embedded)")));
+        assert!(text.contains("raylib library: "));
         assert!(text.contains("Code (executable pages):"));
         assert!(text.contains("Data (other pages):"));
 

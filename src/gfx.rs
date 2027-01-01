@@ -1,10 +1,11 @@
 //! `rash.gfx`: a minimal binding to a raylib shared library loaded on first use.
 
+use crate::picture::{self, Picture};
 use libloading::Library;
-use mlua::{Error, Function, Lua, Table};
+use mlua::{Error, Function, Lua, Table, UserData, UserDataFields, UserDataRef};
 use std::cell::Cell;
 use std::ffi::{c_char, c_int, CString};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -109,6 +110,9 @@ raylib! {
     mouse_wheel = GetMouseWheelMove: fn() -> f32;
     mouse_pressed = IsMouseButtonPressed: fn(c_int) -> bool;
     key_pressed = IsKeyPressed: fn(c_int) -> bool;
+    mouse_down = IsMouseButtonDown: fn(c_int) -> bool;
+    gen_mipmaps = GenTextureMipmaps: fn(*mut Texture);
+    set_texture_filter = SetTextureFilter: fn(Texture, c_int);
 }
 
 static RAYLIB: OnceLock<Raylib> = OnceLock::new();
@@ -134,11 +138,95 @@ fn library_path() -> Result<PathBuf, String> {
         Some(path) => Ok(path),
         None if cfg!(windows) => Err(
             "raylib.dll not found: put it next to the rash executable or on PATH, \
-             or set RASH_RAYLIB to its full path"
+             or set shell.raylib in config.toml or RASH_RAYLIB to its full path"
                 .into(),
         ),
         None => Ok(name.into()),
     }
+}
+
+/// Reads the version resource of a Windows DLL as data.
+fn dll_version(bytes: &[u8]) -> Option<String> {
+    // VS_FIXEDFILEINFO: signature, structure version, then the file version.
+    let start = bytes
+        .windows(4)
+        .position(|window| window == 0xFEEF_04BD_u32.to_le_bytes())?;
+    let field = |offset: usize| {
+        let field = bytes.get(start + offset..start + offset + 2)?;
+        Some(u16::from_le_bytes(field.try_into().ok()?))
+    };
+    Some(format!("{}.{}.{}", field(10)?, field(8)?, field(14)?))
+}
+
+/// Unix libraries carry their version in the name: `libraylib.so.5.5.0` or
+/// `libraylib.5.5.0.dylib`.
+fn file_name_version(name: &str) -> Option<String> {
+    let version = name
+        .strip_prefix("libraylib.so.")
+        .or_else(|| name.strip_prefix("libraylib.")?.strip_suffix(".dylib"))?;
+    version
+        .split('.')
+        .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| version.to_owned())
+}
+
+/// Describes the library `gfx.run` would load, reading it only as a file so
+/// that none of its code runs.
+pub(crate) fn library_description() -> String {
+    let Ok(path) = library_path() else {
+        return "not found".into();
+    };
+    // A bare name is left to the system loader, which only resolves it on load.
+    if path.components().count() == 1 && !path.is_file() {
+        return format!("version unknown ({}, system search)", path.display());
+    }
+    if !path.is_file() {
+        return format!("not found ({})", path.display());
+    }
+    let version = if cfg!(windows) {
+        std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| dll_version(&bytes))
+    } else {
+        // Follow symlinks such as libraylib.so -> libraylib.so.5.5.0.
+        std::fs::canonicalize(&path)
+            .ok()
+            .and_then(|target| file_name_version(target.file_name()?.to_str()?))
+    };
+    format!(
+        "{} ({})",
+        version.as_deref().unwrap_or("version unknown"),
+        path.display()
+    )
+}
+
+/// Whether the library file `gfx.run` needs is installed; nothing is loaded.
+fn available() -> bool {
+    let Ok(path) = library_path() else {
+        return false;
+    };
+    if path.is_file() {
+        return true;
+    }
+    // Unix can leave a bare name to the system loader: check its usual places.
+    if cfg!(windows) || path.components().count() != 1 {
+        return false;
+    }
+    let configured = ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>());
+    let standard = [
+        "/usr/local/lib",
+        "/usr/lib",
+        "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+        "/opt/homebrew/lib",
+    ];
+    configured
+        .chain(standard.map(PathBuf::from))
+        .any(|directory| directory.join(&path).is_file())
 }
 
 fn load() -> mlua::Result<&'static Raylib> {
@@ -164,6 +252,9 @@ impl Drop for Window<'_> {
         if let Some(texture) = self.state.texture.take() {
             unsafe { (self.raylib.unload_texture)(texture) };
         }
+        if let Some((_, texture)) = self.state.picture.take() {
+            unsafe { (self.raylib.unload_texture)(texture) };
+        }
         unsafe { (self.raylib.close_window)() };
         self.state.open.set(false);
     }
@@ -174,6 +265,8 @@ struct State {
     open: Cell<bool>,
     drawing: Cell<bool>,
     texture: Cell<Option<Texture>>,
+    /// Texture of the most recently drawn picture, keyed by its identifier.
+    picture: Cell<Option<(u64, Texture)>>,
 }
 
 impl State {
@@ -360,6 +453,87 @@ fn image(
     Ok(())
 }
 
+fn draw_picture(
+    state: &State,
+    picture: &Picture,
+    position: Vector2,
+    scale: f32,
+) -> mlua::Result<()> {
+    let raylib = state.drawing()?;
+    let (width, height) = picture.pixels.dimensions();
+    let texture = match state.picture.get() {
+        Some((id, texture)) if id == picture.id => texture,
+        previous => {
+            unsafe { (raylib.flush_batch)() };
+            if let Some((_, texture)) = previous {
+                unsafe { (raylib.unload_texture)(texture) };
+                state.picture.set(None);
+            }
+            // MAX_TEXTURE_SIDE keeps both dimensions within c_int.
+            let mut texture = unsafe {
+                (raylib.load_texture)(Image {
+                    data: picture.pixels.as_ptr(),
+                    width: width as c_int,
+                    height: height as c_int,
+                    mipmaps: 1,
+                    format: 7, // PIXELFORMAT_UNCOMPRESSED_R8G8B8A8
+                })
+            };
+            if texture.id == 0 {
+                return Err(Error::RuntimeError("cannot create an image texture".into()));
+            }
+            unsafe { (raylib.gen_mipmaps)(&mut texture) };
+            state.picture.set(Some((picture.id, texture)));
+            texture
+        }
+    };
+    // `scale` is relative to the file, which may be larger than the texture.
+    let scale = scale * picture.width as f32 / width as f32;
+    unsafe {
+        // Smooth when reducing, crisp pixels when magnifying.
+        (raylib.set_texture_filter)(texture, if scale < 2.0 { 2 } else { 0 });
+        (raylib.draw_texture)(texture, position, 0.0, scale, color([255; 3]));
+    }
+    Ok(())
+}
+
+impl UserData for Picture {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_field_method_get("width", |_, picture| Ok(picture.width));
+        fields.add_field_method_get("height", |_, picture| Ok(picture.height));
+        fields.add_field_method_get("decoder", |_, picture| Ok(picture.decoder));
+    }
+}
+
+fn add_pictures(lua: &Lua, gfx: &Table, state: &Rc<State>) -> mlua::Result<()> {
+    gfx.set(
+        "load_image",
+        lua.create_function(|_, path: String| {
+            picture::load(Path::new(&path))
+                .map_err(|error| Error::RuntimeError(format!("cannot load {path}: {error}")))
+        })?,
+    )?;
+    gfx.set(
+        "image_formats",
+        lua.create_function(|lua, ()| {
+            let formats = lua.create_table()?;
+            formats.set("builtin", picture::builtin_extensions())?;
+            formats.set("system", picture::system_extensions())?;
+            Ok(formats)
+        })?,
+    )?;
+    let state = Rc::clone(state);
+    gfx.set(
+        "draw_image",
+        lua.create_function(
+            move |_, (image, x, y, scale): (UserDataRef<Picture>, f32, f32, f32)| {
+                draw_picture(&state, &image, Vector2 { x, y }, scale)
+            },
+        )?,
+    )?;
+    Ok(())
+}
+
 fn key_code(name: &str) -> mlua::Result<c_int> {
     Ok(match name.to_ascii_lowercase().as_str() {
         "space" => 32,
@@ -375,7 +549,25 @@ fn key_code(name: &str) -> mlua::Result<c_int> {
     })
 }
 
+fn button_code(button: &str) -> mlua::Result<c_int> {
+    match button {
+        "left" => Ok(0),
+        "right" => Ok(1),
+        "middle" => Ok(2),
+        _ => Err(Error::RuntimeError(format!("unknown button: {button}"))),
+    }
+}
+
 fn add_input(lua: &Lua, gfx: &Table, state: &Rc<State>) -> mlua::Result<()> {
+    let down_state = Rc::clone(state);
+    gfx.set(
+        "mouse_down",
+        lua.create_function(move |_, button: String| {
+            let raylib = down_state.window()?;
+            let button = button_code(&button)?;
+            Ok(unsafe { (raylib.mouse_down)(button) })
+        })?,
+    )?;
     let mouse_state = Rc::clone(state);
     gfx.set(
         "mouse",
@@ -397,12 +589,7 @@ fn add_input(lua: &Lua, gfx: &Table, state: &Rc<State>) -> mlua::Result<()> {
         "mouse_pressed",
         lua.create_function(move |_, button: String| {
             let raylib = button_state.window()?;
-            let button = match button.as_str() {
-                "left" => 0,
-                "right" => 1,
-                "middle" => 2,
-                _ => return Err(Error::RuntimeError(format!("unknown button: {button}"))),
-            };
+            let button = button_code(&button)?;
             Ok(unsafe { (raylib.mouse_pressed)(button) })
         })?,
     )?;
@@ -421,7 +608,7 @@ fn add_input(lua: &Lua, gfx: &Table, state: &Rc<State>) -> mlua::Result<()> {
 pub fn create(lua: &Lua, interrupt: Option<Arc<AtomicBool>>) -> mlua::Result<Table> {
     let state = Rc::new(State::default());
     let gfx = lua.create_table()?;
-
+    gfx.set("available", lua.create_function(|_, ()| Ok(available()))?)?;
     let run_state = Rc::clone(&state);
     gfx.set(
         "run",
@@ -444,6 +631,7 @@ pub fn create(lua: &Lua, interrupt: Option<Arc<AtomicBool>>) -> mlua::Result<Tab
         lua.create_function(move |_, options: Table| cube(cube_state.drawing()?, options))?,
     )?;
     add_input(lua, &gfx, &state)?;
+    add_pictures(lua, &gfx, &state)?;
     let image_state = Rc::clone(&state);
     gfx.set(
         "image",
@@ -484,4 +672,32 @@ pub fn create(lua: &Lua, interrupt: Option<Arc<AtomicBool>>) -> mlua::Result<Tab
         )?,
     )?;
     Ok(gfx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dll_version, file_name_version};
+
+    #[test]
+    fn reads_library_versions_without_loading() {
+        let mut resource = vec![0, 0];
+        resource.extend(0xFEEF_04BD_u32.to_le_bytes());
+        // Structure version, then minor, major, revision and build.
+        for word in [0_u16, 1, 5, 5, 7, 2] {
+            resource.extend(word.to_le_bytes());
+        }
+        assert_eq!(dll_version(&resource), Some("5.5.2".into()));
+        assert_eq!(dll_version(&resource[..12]), None);
+
+        assert_eq!(
+            file_name_version("libraylib.so.5.5.0"),
+            Some("5.5.0".into())
+        );
+        assert_eq!(
+            file_name_version("libraylib.5.5.0.dylib"),
+            Some("5.5.0".into())
+        );
+        assert_eq!(file_name_version("libraylib.so"), None);
+        assert_eq!(file_name_version("libraylib.dylib"), None);
+    }
 }

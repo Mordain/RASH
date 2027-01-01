@@ -33,3 +33,4 @@ This selects GNU for this build without changing your default Rust toolchain.
 :start
 rustup toolchain install stable-msvc
 cargo +stable-msvc build --release
+target\release\rash.exe

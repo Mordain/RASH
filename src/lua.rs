@@ -448,6 +448,9 @@ fn with_runtime(
 
         let rash = lua.create_table()?;
         rash.set("null", lua.null())?;
+        if let Ok(executable) = std::env::current_exe() {
+            rash.set("executable", executable.to_string_lossy())?;
+        }
         rash.set(
             "terminal_size",
             lua.create_function(|_, ()| {

@@ -70,6 +70,14 @@ configured linker and Rust flags. It is not necessarily the downstream linker
 invoked by a driver such as GCC, and final-invocation overrides or compiler
 wrappers may differ from the probe. If the probe fails, it reports unavailable.
 
+The `raylib library` line names the file `rash.gfx` would load, found at run
+time through `RASH_RAYLIB`, `shell.raylib` in `config.toml`, the executable's
+directory and PATH. The file is
+only read, never loaded or initialised. On Windows the version comes from the
+DLL's version resource; elsewhere from the versioned file name, such as
+`libraylib.so.5.5.0`. Where the library is left to the system loader's own
+search, the version is reported as unknown.
+
 Use `@SET NAME="value with spaces"` for values containing spaces. `@SET NAME=`
 sets an empty value. Changes apply to the current RASH process and commands it
 launches; they do not change the parent process or persist across sessions.

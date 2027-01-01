@@ -47,6 +47,8 @@ other process and scripting details.
   an array of string arguments, without a system shell. Standard input, output,
   and error are inherited; output is not captured. Returns the process status
   and raises an error if the process cannot be started.
+- `rash.executable`: path of the running RASH program, for use with
+  `rash.exec` to run another script.
 - `rash.match(pattern, text)`: search with a Rust regular expression. Recently
   used patterns are cached for the Lua invocation.
 - `rash.list_files(directory, recursive)` and `rash.file_info(path)`: list
@@ -98,9 +100,11 @@ Existing `startup.bas` files are not changed or run.
 ## Graphics
 
 `rash.gfx` loads a [raylib 5](https://www.raylib.com/) shared library the first
-time `gfx.run` is called. It uses the file named by `RASH_RAYLIB`, otherwise
-`raylib.dll` (`libraylib.so`/`.dylib` elsewhere) next to the `rash` executable
-or on PATH. The current directory is not searched on Windows.
+time `gfx.run` is called. It uses the file named by `RASH_RAYLIB`, then by
+`shell.raylib` in `config.toml`, otherwise `raylib.dll`
+(`libraylib.so`/`.dylib` elsewhere) next to the `rash` executable or on PATH.
+The current directory is not searched on Windows. A configured path is passed to
+child processes as `RASH_RAYLIB`.
 
 - `rash.gfx.run { draw = fn, update = fn, width = 800, height = 600,
   title = "RASH", fps = 60 }`: open a window and run until it is closed or
@@ -121,7 +125,17 @@ or on PATH. The current directory is not searched on Windows.
   `"right"`, or `"middle"` was pressed this frame.
 - `rash.gfx.key_pressed(name)`: whether a key was pressed this frame. Names
   are a letter, a digit, `space`, `enter`, `up`, `down`, `left`, or `right`.
+- `rash.gfx.load_image(path)`: decode a still image without opening a window.
+  Built-in decoders are tried first, then the Windows codecs. The result has
+  `width`, `height`, and `decoder` fields. Errors are raised.
+- `rash.gfx.draw_image(image, x, y, scale)`: draw a loaded image. Images wider
+  or taller than 8192 pixels are stored at reduced resolution.
+- `rash.gfx.image_formats()`: `{builtin = {...}, system = {...}}`, the file
+  extensions that can be decoded. `system` depends on the installed codecs.
+- `rash.gfx.available()`: whether the raylib library file is installed. It is
+  not loaded.
+- `rash.gfx.mouse_down(button)`: whether a mouse button is being held.
 
-Colour components are integers from 0 to 255. `clear`, `cube`, `text`, and
-`image` work only inside `draw`; input functions work in `update` or `draw`
-while the window is open.
+Colour components are integers from 0 to 255. `clear`, `cube`, `text`, `image`,
+and `draw_image` work only inside `draw`; input functions work in `update` or
+`draw` while the window is open.

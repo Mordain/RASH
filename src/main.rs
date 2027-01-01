@@ -3,6 +3,7 @@ mod formatting;
 mod gfx;
 mod history;
 mod lua;
+mod picture;
 mod process_status;
 mod services;
 mod shell;

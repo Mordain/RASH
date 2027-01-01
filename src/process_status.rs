@@ -46,6 +46,11 @@ pub fn write_status(cwd: &Path, args: &[String], output: &mut dyn Write) -> io::
     )?;
     writeln!(output, "Scripting:")?;
     writeln!(output, "  Lua runtime: {lua_version} (embedded)")?;
+    writeln!(
+        output,
+        "  raylib library: {}",
+        crate::gfx::library_description()
+    )?;
     writeln!(output, "  Lua state: fresh per invocation")?;
     writeln!(output, "  Native C module loading: disabled")?;
     writeln!(output, "  Script sandbox: none")?;

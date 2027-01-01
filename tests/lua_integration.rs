@@ -119,6 +119,33 @@ fn graphics_report_misuse_and_a_missing_library() {
 }
 
 #[test]
+fn graphics_load_images_and_list_formats() {
+    let directory = TestDirectory::new();
+    let script = directory.0.join("load.lua");
+    let picture = directory.0.join("two.ppm");
+    std::fs::write(&picture, b"P6 2 1 255\n\xff\0\0\0\xff\0").unwrap();
+    std::fs::write(
+        &script,
+        "local image = rash.gfx.load_image(arg[1])
+         print(image.width, image.height, image.decoder)
+         print(table.concat(rash.gfx.image_formats().builtin, ' '))
+         print((pcall(rash.gfx.load_image, arg[0])))",
+    )
+    .unwrap();
+
+    let output = rash_command(&directory)
+        .arg(&script)
+        .arg(&picture)
+        .output()
+        .unwrap();
+
+    let output = success(&output);
+    assert!(output.starts_with("2\t1\tbuilt-in\n"));
+    assert!(output.contains(" png "));
+    assert!(output.ends_with("false\n"));
+}
+
+#[test]
 fn cli_uses_the_isolated_config_and_history_directory() {
     let directory = TestDirectory::new();
     let config = directory.0.join("config.toml");
@@ -1026,6 +1053,46 @@ fn file_manager_views_files_safely() {
 
 #[cfg(any(unix, windows))]
 #[test]
+fn file_manager_opens_images_in_the_viewer_only_when_raylib_is_installed() {
+    if !busybox_available() {
+        return;
+    }
+    let directory = TestDirectory::new();
+    let files = directory.0.join("files");
+    std::fs::create_dir(&files).unwrap();
+    std::fs::write(files.join("broken.png"), "not an image").unwrap();
+    let library = directory.0.join("raylib.dll");
+    let start = || {
+        let mut command = portable_pty::CommandBuilder::new(env!("CARGO_BIN_EXE_rash"));
+        command.arg(example("mc.lua"));
+        command.arg(&files);
+        command.env("RASH_RAYLIB", &library);
+        let manager = TestTerminal::start(&directory, command);
+        manager.expect("", &["Quit"]);
+        manager
+    };
+    let (view, down) = ("\x1bOR", "\x1b[B");
+
+    let manager = start();
+    manager.expect(&format!("{down}{view}"), &["not an image", "hex"]);
+    manager.expect("q", &["Quit"]);
+    manager.quit();
+
+    // A stand-in is enough: the viewer rejects the file before loading raylib.
+    std::fs::write(&library, "").unwrap();
+    let manager = start();
+    manager.expect(
+        &format!("{down}{view}"),
+        &["Viewing broken.png", "iv:", "Press any key"],
+    );
+    manager.expect(" ", &["Image viewer failed: broken.png"]);
+    manager.expect("\r", &["Press any key"]);
+    manager.expect(" ", &["Quit"]);
+    manager.quit();
+}
+
+#[cfg(any(unix, windows))]
+#[test]
 fn file_manager_sorts_the_active_panel() {
     if !busybox_available() {
         return;
@@ -1601,6 +1668,36 @@ fn lua_directory_defaults_to_examples_relative_to_executable() {
     )
     .unwrap();
     assert_eq!(success(&run("directory_choice")), "override\n");
+}
+
+#[test]
+fn config_file_names_the_raylib_library_unless_the_environment_does() {
+    let directory = TestDirectory::new();
+    std::fs::write(
+        directory.0.join("config.toml"),
+        "[shell]\nraylib = 'configured.dll'\n",
+    )
+    .unwrap();
+    let status = |variable: Option<&Path>| {
+        let mut command = rash_command(&directory);
+        command.env_remove("RASH_RAYLIB").args(["-c", "@status"]);
+        if let Some(path) = variable {
+            command.env("RASH_RAYLIB", path);
+        }
+        success(&command.output().unwrap())
+    };
+
+    let configured = directory.0.join("configured.dll");
+    assert!(status(None).contains(&format!(
+        "raylib library: not found ({})",
+        configured.display()
+    )));
+
+    let variable = directory.0.join("variable.dll");
+    assert!(status(Some(&variable)).contains(&format!(
+        "raylib library: not found ({})",
+        variable.display()
+    )));
 }
 
 #[test]
